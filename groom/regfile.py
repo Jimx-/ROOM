@@ -159,9 +159,6 @@ class RegReadDecoder(Elaboratable):
         m.d.comb += [
             fp_decoder.iss_uop.eq(self.dis_uop),
             fp_decoder.iss_valid.eq(self.dis_valid),
-        ]
-
-        m.d.comb += [
             self.rrd_uop.eq(
                 Mux(
                     self.dis_uop.fp_valid & ~self.dis_uop.uses_ldq

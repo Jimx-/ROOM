@@ -1104,9 +1104,8 @@ class AsyncCopyCompletion(HasCoreParams, Elaboratable):
         for i in range(self.n_tokens):
             token_ok_terms.append((picked_id == i) & tk_free[i]
                                   & (tk_gen[i] == picked_gen))
-        m.d.comb += token_ok.eq(Cat(*token_ok_terms).any())
-
         m.d.comb += [
+            token_ok.eq(Cat(*token_ok_terms).any()),
             self.cmd.valid.eq(launch_pick_valid & token_ok),
             self.cmd.bits.eq(launch_arr[launch_pick].bits.cmd),
         ]

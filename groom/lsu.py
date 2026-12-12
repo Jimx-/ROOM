@@ -202,9 +202,6 @@ class SharedMemory(HasCoreParams, Elaboratable):
                 store_gen.typ.eq(self.req[w].bits.uop.mem_size),
                 store_gen.addr.eq(self.req[w].bits.addr),
                 store_gen.data_in.eq(self.req[w].bits.data),
-            ]
-
-            m.d.comb += [
                 s0_req[w].eq(self.req[w].bits),
                 s0_req[w].data.eq(store_gen.data_out),
                 s0_write_masks[w].eq(store_gen.mask),
@@ -461,9 +458,6 @@ class SharedMemory(HasCoreParams, Elaboratable):
                 load_gen.signed.eq(s2_req[w].uop.mem_signed),
                 load_gen.addr.eq(s2_req[w].addr),
                 load_gen.data_in.eq(s2_bank_reads[s2_bank_selection[w]]),
-            ]
-
-            m.d.comb += [
                 self.resp[w].valid.eq(s2_valids[w] & ~s2_nacks[w]),
                 self.resp[w].bits.uop.eq(s2_req[w].uop),
                 self.resp[w].bits.data.eq(load_gen.data_out),

@@ -210,7 +210,7 @@ class WarpScheduler(HasCoreParams, AutoCSR, Elaboratable):
         active_warps = Signal(self.n_warps, reset=1)
         stalled_warps = Signal(self.n_warps)
         ready_warps = Signal(self.n_warps)
-        copy_warps = Signal(self.n_warps, name='copy_warps')
+        copy_warps = Signal(self.n_warps)
         barrier_masks = Array(
             Signal(self.n_warps, name=f'barrier_mask{i}')
             for i in range(self.n_barriers))
@@ -578,9 +578,6 @@ class IFStage(HasCoreParams, AutoCSR, Elaboratable):
             s0_wid.eq(warp_sched.ifetch_req.bits.wid),
             s0_tmask.eq(warp_sched.ifetch_req.bits.tmask),
             warp_sched.ifetch_req.ready.eq(1),
-        ]
-
-        m.d.comb += [
             icache.req.bits.addr.eq(s0_vpc),
             icache.req.valid.eq(s0_valid),
         ]

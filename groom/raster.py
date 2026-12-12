@@ -445,9 +445,6 @@ class SampleEvaluator(Elaboratable):
             edge3_eval.edge.eq(self.edge3),
             edge3_eval.p.eq(self.p),
             edge3_eval.out.ready.eq(self.out.ready),
-        ]
-
-        m.d.comb += [
             self.out.valid.eq(edge1_eval.out.valid & edge2_eval.out.valid
                               & edge3_eval.out.valid),
             self.out.bits.x.eq(edge1_eval.out.bits),
@@ -1103,9 +1100,8 @@ class RasterUnit(HasRasterParams, Elaboratable):
         ]
 
         raster_slice = m.submodules.raster_slice = RasterSlice(self.params)
-        m.d.comb += fetch_unit.req.connect(raster_slice.req)
-
         m.d.comb += [
+            fetch_unit.req.connect(raster_slice.req),
             raster_slice.viewport.width.eq(640),
             raster_slice.viewport.height.eq(480),
         ]
@@ -1139,11 +1135,8 @@ class RasterUnit(HasRasterParams, Elaboratable):
                         m.d.comb += [
                             req.ready.eq(1),
                             raster_slice.r_en.eq(1),
-                        ]
-
-                        m.d.comb += [
-                            rr.eq(r) for rr, r in zip(req.bits.resp,
-                                                      raster_slice.r_quads)
+                            *[rr.eq(r) for rr, r in zip(req.bits.resp,
+                                                        raster_slice.r_quads)],
                         ]
 
         return m

@@ -59,14 +59,12 @@ class Cluster(HasClusterParams, Elaboratable):
                                  size_width=3,
                                  source_id_width=self.source_id_width,
                                  sink_id_width=self.sink_id_width,
-                                 has_bce=True,
-                                 name='dbus')
+                                 has_bce=True)
 
         self.dbus_mmio = tl.Interface(data_width=64,
                                       addr_width=32,
                                       size_width=3,
-                                      source_id_width=self.source_id_width,
-                                      name='dbus_mmio')
+                                      source_id_width=self.source_id_width)
 
         self.periph_buses = [self.dbus, self.dbus_mmio]
 
@@ -187,8 +185,7 @@ class Cluster(HasClusterParams, Elaboratable):
                                   size_width=3,
                                   source_id_width=self.source_id_width,
                                   sink_id_width=self.sink_id_width,
-                                  has_bce=True,
-                                  name='dache_bus')
+                                  has_bce=True)
 
         dcache_params = self.core_params.copy()
         dcache_params['pma_regions'] = self.pma_regions
@@ -411,8 +408,7 @@ class GroomWrapper(HasClusterParams, Elaboratable):
         self.dbus_mmio = tl.Interface(data_width=64,
                                       addr_width=32,
                                       size_width=3,
-                                      source_id_width=8,
-                                      name='dbus_mmio')
+                                      source_id_width=8)
 
         l2_in_source_width = self.l2cache_params['in_bus']['source_id_width']
 

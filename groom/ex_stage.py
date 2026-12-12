@@ -391,9 +391,8 @@ class ALUExecUnit(ExecUnit, AutoCSR):
                 generate_imm(alu.resp.bits.uop.imm_packed, ImmSel.I)),
             self.iresp.bits.uop.csr_cmd.eq(
                 Mux(alu.resp.valid, alu.resp.bits.uop.csr_cmd, CSRCommand.X)),
+            self.req.ready.eq(1),
         ]
-
-        m.d.comb += self.req.ready.eq(1)
         with m.If(self.req.bits.uop.fu_type == FUType.MUL):
             m.d.comb += self.req.ready.eq(~imul_busy)
         with m.Elif(self.req.bits.uop.fu_type_has(FUType.I2F)):
@@ -499,9 +498,8 @@ class FPUExecUnit(ExecUnit):
             fpiu_q.deq.connect(resp_arb.inp[0]),
             fp_stq.deq.connect(resp_arb.inp[1]),
             resp_arb.out.connect(self.mem_iresp),
+            fpiu_busy.eq(fpiu_q.count.any() | fp_stq.count.any()),
         ]
-
-        m.d.comb += fpiu_busy.eq(fpiu_q.count.any() | fp_stq.count.any())
 
         fresp_valid = 0
         for fu in reversed(fu_units):
@@ -516,11 +514,12 @@ class FPUExecUnit(ExecUnit):
                     Cat(*self.fresp.bits.fflags).eq(Cat(*fu.resp.bits.fflags)),
                 ]
 
-        m.d.comb += self.fresp.valid.eq(
-            fresp_valid
-            & ~(fpu.resp.valid & fpu.resp.bits.uop.fu_type_has(FUType.F2I)))
-
-        m.d.comb += self.req.ready.eq(1)
+        m.d.comb += [
+            self.fresp.valid.eq(
+                fresp_valid
+                & ~(fpu.resp.valid & fpu.resp.bits.uop.fu_type_has(FUType.F2I))),
+            self.req.ready.eq(1),
+        ]
         with m.If(self.req.bits.uop.fu_type_has(FUType.FDIV)):
             m.d.comb += self.req.ready.eq(~fdiv_busy)
         with m.Elif(self.req.bits.uop.fu_type_has(FUType.F2I)):

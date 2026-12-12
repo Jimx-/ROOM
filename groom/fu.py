@@ -329,13 +329,10 @@ class ALUUnit(PipelinedFunctionalUnit):
         m.d.comb += [
             jalr_target.eq(jalr_rs1_data + target_offset),
             br_target.eq(uop.pc + target_offset),
-        ]
-
-        m.d.comb += [
             br_res.valid.eq(is_br | is_jal | is_jalr),
             br_res.bits.wid.eq(self.req.bits.wid),
             br_res.bits.taken.eq(br_taken),
-            br_res.bits.target.eq(Mux(is_jalr, jalr_target, br_target))
+            br_res.bits.target.eq(Mux(is_jalr, jalr_target, br_target)),
         ]
 
         #
@@ -393,9 +390,8 @@ class MultiplierUnit(PipelinedFunctionalUnit):
                 mul.req.bits.in1.eq(self.req.bits.rs1_data[w]),
                 mul.req.bits.in2.eq(self.req.bits.rs2_data[w]),
                 mul.req.valid.eq(self.req.valid),
+                self.resp.bits.data[w].eq(mul.resp_data),
             ]
-
-            m.d.comb += self.resp.bits.data[w].eq(mul.resp_data)
 
         return m
 
@@ -738,9 +734,6 @@ class IntToFPUnit(PipelinedFunctionalUnit, HasFPUParams):
                 ifpu.inp.bits.dst_fmt.eq(
                     self.tag_to_format(self.req.bits.uop.fp_out_tag)),
                 ifpu.inp.bits.int_fmt.eq(Cat(typ[1], 1)),
-            ]
-
-            m.d.comb += [
                 self.resp.bits.data[w].eq(
                     self.nan_box(
                         Mux(ifpu.out.valid, ifpu.out.bits.data,
@@ -970,16 +963,17 @@ class FPUUnit(PipelinedFunctionalUnit, HasFPUParams):
                                               & (fmt_in == FPFormat.H))
 
             fmv_data = Signal.like(in_pipe.out.bits)
-            m.d.comb += fmv_data.eq(
-                Mux(
-                    self.use_zfh
-                    & (self.resp.bits.uop.fp_in_tag == self.type_tag.H),
-                    sign_extend(in_pipe.out.bits[:16], len(fmv_data)),
-                    Mux(self.resp.bits.uop.fp_single,
-                        sign_extend(in_pipe.out.bits[:32], len(fmv_data)),
-                        in_pipe.out.bits)))
-
-            m.d.comb += self.resp.bits.data[w].eq(fmv_data)
+            m.d.comb += [
+                fmv_data.eq(
+                    Mux(
+                        self.use_zfh
+                        & (self.resp.bits.uop.fp_in_tag == self.type_tag.H),
+                        sign_extend(in_pipe.out.bits[:16], len(fmv_data)),
+                        Mux(self.resp.bits.uop.fp_single,
+                            sign_extend(in_pipe.out.bits[:32], len(fmv_data)),
+                            in_pipe.out.bits))),
+                self.resp.bits.data[w].eq(fmv_data),
+            ]
             with m.If(sfma.out.valid):
                 m.d.comb += [
                     self.resp.bits.data[w].eq(

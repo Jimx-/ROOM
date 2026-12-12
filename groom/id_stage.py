@@ -279,13 +279,10 @@ class DecodeStage(HasCoreParams, Elaboratable):
             self.stall_req.bits.wid.eq(self.fetch_packet.bits.wid),
             self.stall_req.bits.stall.eq(stall_warp & ~copy_nopark),
             self.stall_req.bits.copy.eq(stall_warp & copy_park),
-        ]
-
-        m.d.comb += [
             self.valid.eq(self.fetch_packet.valid),
             self.uop.eq(dec_unit.out_uop),
             self.wid.eq(self.fetch_packet.bits.wid),
-            self.fetch_packet.ready.eq(self.ready)
+            self.fetch_packet.ready.eq(self.ready),
         ]
 
         if self.sim_debug:

@@ -122,8 +122,7 @@ class Core(HasCoreParams, Elaboratable):
                                  addr_width=32,
                                  size_width=3,
                                  source_id_width=ibus_source_width,
-                                 sink_id_width=ibus_sink_width,
-                                 name='ibus')
+                                 sink_id_width=ibus_sink_width)
 
         self.periph_buses = [self.ibus]
 

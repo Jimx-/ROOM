@@ -265,9 +265,8 @@ class CSRFile(HasCoreParams, Elaboratable):
                                 csr.re[t].eq(p.cmd[1] & p.tmask[t]),
                                 r_data[t * self.width:(t + 1) * self.width].eq(
                                     csr.r[t]),
+                                csr.we[t].eq(p.cmd[2] & p.tmask[t]),
                             ]
-
-                            m.d.comb += csr.we[t].eq(p.cmd[2] & p.tmask[t])
                             for i in range(min(self.width, len(csr.w[t]))):
                                 rw = (1 << i) & csr.mask
                                 m.d.comb += csr.w[t][i].eq(
