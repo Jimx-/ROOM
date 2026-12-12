@@ -5,6 +5,7 @@ from amaranth.hdl.ast import ValueCastable
 from groom.if_stage import IFStage, IFDebug
 from groom.id_stage import DecodeStage, IDDebug
 from groom.dispatch import Dispatcher
+from groom.perf import CORE_EVENTS
 from groom.issue import Scoreboard
 from groom.regfile import RegisterFile, RegisterRead, WritebackDebug
 from groom.ex_stage import ALUExecUnit, ExecDebug
@@ -78,6 +79,8 @@ class Core(HasCoreParams, Elaboratable):
         super().__init__(params)
 
         self.sim_debug = sim_debug
+        if self.perf_counters:
+            self.perf_events = Signal(len(CORE_EVENTS))
 
         self.reset_vector = Signal(32)
         self.busy = Signal()
@@ -270,6 +273,31 @@ class Core(HasCoreParams, Elaboratable):
                 fp_pipeline.int_dis_ready.eq(iregread.dis_ready
                                              & lsu_dis_ready),
                 fp_pipeline.int_sb_ready.eq(scoreboard.dis_ready),
+            ]
+
+        if self.perf_counters:
+            dispatched = dispatcher.dis_valid & dispatcher.dis_ready
+            selected_blocked = dispatcher.dis_valid & ~dispatcher.dis_ready
+            queued_unselected = ~dispatcher.dis_valid & dispatcher.candidate
+            int_backpressure = dis_is_int & ~iregread.dis_ready
+            fp_backpressure = (dis_is_fp & ~fp_pipeline.perf_regread_ready
+                               if self.use_fpu else Const(0))
+
+            m.d.comb += [
+                dispatcher.int_head_ready.eq(scoreboard.head_ready),
+                dispatcher.fp_head_ready.eq(fp_head_ready),
+                self.perf_events.eq(Cat(
+                    dispatched, selected_blocked, queued_unselected,
+                    ~dispatcher.dis_valid & ~dispatcher.candidate,
+                    *[queued_unselected & reason
+                      for reason in dispatcher.pre_rejections],
+                    selected_blocked & ~scoreboard.dis_ready,
+                    selected_blocked & ~fp_sb_ready,
+                    selected_blocked & ~lsu_dis_ready,
+                    selected_blocked & (int_backpressure | fp_backpressure),
+                    *[~dispatched & wait for wait in if_stage.perf_waits[:3]],
+                    if_stage.perf_waits[3], self.busy,
+                )),
             ]
 
         for irr_rp, rp in zip(iregread.read_ports, iregfile.read_ports):

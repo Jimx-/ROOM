@@ -195,6 +195,8 @@ class WarpScheduler(HasCoreParams, AutoCSR, Elaboratable):
                                params)
 
         self.busy = Signal()
+        if self.perf_counters:
+            self.perf_waits = Signal(4)
 
     def elaborate(self, platform):
         m = Module()
@@ -301,6 +303,16 @@ class WarpScheduler(HasCoreParams, AutoCSR, Elaboratable):
         barrier_stall_mask = 0
         for b in range(self.n_barriers):
             barrier_stall_mask |= barrier_masks[b]
+
+        if self.perf_counters:
+            barrier_warps = barrier_stall_mask | barrier_waiting
+            active = active_warps.any()
+            m.d.comb += self.perf_waits.eq(Cat(
+                active & ~(active_warps & ~copy_warps).any(),
+                active & ~(active_warps & ~barrier_warps).any(),
+                active & ~(active_warps & ~(copy_warps | barrier_warps)).any(),
+                ~active,
+            ))
 
         # Picking a warp with a full dispatch queue would stall F2.
         # No other instruction can fill its queue between pick and decode.
@@ -546,6 +558,8 @@ class IFStage(HasCoreParams, AutoCSR, Elaboratable):
         self._warp_sched = WarpScheduler(self.params)
 
         self.busy = Signal()
+        if self.perf_counters:
+            self.perf_waits = Signal(4)
 
         if sim_debug:
             self.if_debug = Valid(IFDebug, params)
@@ -566,6 +580,9 @@ class IFStage(HasCoreParams, AutoCSR, Elaboratable):
             warp_sched.warp_room.eq(self.warp_room),
             self.busy.eq(warp_sched.busy),
         ]
+        if self.perf_counters:
+            m.d.comb += self.perf_waits.eq(warp_sched.perf_waits)
+
         for stack_ptr, sched_stack_ptr in zip(self.stack_ptrs,
                                               warp_sched.stack_ptrs):
             m.d.comb += stack_ptr.eq(sched_stack_ptr)

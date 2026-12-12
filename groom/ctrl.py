@@ -1,11 +1,13 @@
 from amaranth import *
 
+from groom.perf import CLUSTER_EVENTS, CORE_EVENTS
+
 from roomsoc.peripheral import Peripheral
 
 
 class GroomController(Peripheral, Elaboratable):
 
-    def __init__(self, num_clusters, name=None):
+    def __init__(self, num_clusters, name=None, *, num_cores_per_cluster=0):
         super().__init__(name=name)
         self.num_clusters = num_clusters
 
@@ -30,6 +32,18 @@ class GroomController(Peripheral, Elaboratable):
         self._raster_tile_addr = bank.csr(32, 'rw')
         self._raster_prim_addr = bank.csr(32, 'rw')
         self._raster_prim_stride = bank.csr(16, 'rw')
+
+        self.num_cores_per_cluster = num_cores_per_cluster
+        if num_cores_per_cluster:
+            count = num_clusters * (num_cores_per_cluster * len(CORE_EVENTS)
+                                    + len(CLUSTER_EVENTS))
+            self.perf_running = Signal()
+            self.perf_snapshots = [Signal(64, name=f'perf_snapshot{i}')
+                                   for i in range(count)]
+            self._perf_status = bank.csr(32, 'r', addr=0x20)
+            self._perf_index = bank.csr(32, 'rw', addr=0x24)
+            self._perf_low = bank.csr(32, 'r', addr=0x28)
+            self._perf_high = bank.csr(32, 'r', addr=0x2c)
 
         self._bridge = self.bridge(data_width=32, granularity=8, alignment=2)
         self.bus = self._bridge.bus
@@ -81,5 +95,31 @@ class GroomController(Peripheral, Elaboratable):
             m.d.sync += self._raster_prim_stride.r_data.eq(
                 self._raster_prim_stride.w_data)
         m.d.comb += self.raster_prim_stride.eq(self._raster_prim_stride.r_data)
+
+        if self.num_cores_per_cluster:
+            sample_valid = Signal()
+            counting = Signal()
+            snapshot_valid = Signal()
+            index = self._perf_index.r_data
+            selected = Signal(64)
+            m.d.comb += [
+                self.perf_running.eq(self.core_enable & self.core_busy),
+                self._perf_status.r_data.eq(Cat(
+                    snapshot_valid & ~(self.perf_running | sample_valid | counting),
+                    self.perf_running | sample_valid | counting,
+                    Const(0, 14), Const(1, 16))),
+                self._perf_low.r_data.eq(selected[:32]),
+                self._perf_high.r_data.eq(selected[32:]),
+            ]
+            with m.If(index < len(self.perf_snapshots)):
+                m.d.comb += selected.eq(Array(self.perf_snapshots)[index])
+            m.d.sync += [
+                sample_valid.eq(self.perf_running),
+                counting.eq(sample_valid),
+            ]
+            with m.If(counting & ~sample_valid):
+                m.d.sync += snapshot_valid.eq(1)
+            with m.If(self._perf_index.w_stb):
+                m.d.sync += index.eq(self._perf_index.w_data)
 
         return m

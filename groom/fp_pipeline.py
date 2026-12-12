@@ -19,6 +19,8 @@ class FPPipeline(HasFPUParams, AutoCSR, Elaboratable):
 
     def __init__(self, params, sim_debug=False):
         super().__init__(params)
+        if self.perf_counters:
+            self.perf_regread_ready = Signal()
 
         self.sim_debug = sim_debug
 
@@ -128,6 +130,9 @@ class FPPipeline(HasFPUParams, AutoCSR, Elaboratable):
             fregread.dis_uop.eq(self.dis_uop),
             fregread.dis_wid.eq(self.dis_wid),
         ]
+
+        if self.perf_counters:
+            m.d.comb += self.perf_regread_ready.eq(fregread.dis_ready)
 
         dis_ready = (~dis_is_int | self.int_dis_ready) & (~dis_is_fp
                                                           | fregread.dis_ready)

@@ -33,6 +33,12 @@ class Dispatcher(HasCoreParams, Elaboratable):
         # Registered per-warp readiness hints gate arbitration requests.
         # Passthrough grants are checked by the existing sb_uop lookahead.
         self.head_ready = Signal(self.n_warps)
+        if self.perf_counters:
+            self.int_head_ready = Signal(self.n_warps)
+            self.fp_head_ready = Signal(self.n_warps)
+            self.candidate = Signal()
+            self.pre_rejections = Signal(3)
+
         # Tell the scheduler which warps can accept another instruction.
         self.warp_room = Signal(self.n_warps)
 
@@ -56,6 +62,11 @@ class Dispatcher(HasCoreParams, Elaboratable):
         ]
 
         can_passthrough = Signal()
+        if self.perf_counters:
+            candidates = Signal(self.n_warps)
+            int_reject = Signal(self.n_warps)
+            fp_reject = Signal(self.n_warps)
+            mem_reject = Signal(self.n_warps)
 
         for i in range(self.n_warps):
             queue = Queue(self.issue_queue_depth,
@@ -96,6 +107,13 @@ class Dispatcher(HasCoreParams, Elaboratable):
             head_is_lsu = Mux(reading, deq_uops[i].fu_type_has(FUType.MEM),
                               q_out_buffer[i].fu_type_has(FUType.MEM))
             mem_blocked = head_is_lsu & self.lsu_occupied[i]
+            if self.perf_counters:
+                m.d.comb += [
+                    candidates[i].eq(head_valid),
+                    int_reject[i].eq(head_valid & ~self.int_head_ready[i]),
+                    fp_reject[i].eq(head_valid & ~self.fp_head_ready[i]),
+                    mem_reject[i].eq(head_valid & mem_blocked),
+                ]
 
             m.d.comb += requests[i].eq(
                 head_valid & ~mem_blocked & self.head_ready[i])
@@ -138,6 +156,13 @@ class Dispatcher(HasCoreParams, Elaboratable):
         dec_mem_blocked = (self.dec_uop.fu_type_has(FUType.MEM)
                            & self.lsu_occupied.bit_select(self.dec_wid, 1))
         bypass_candidate = dec_fire & can_passthrough
+        if self.perf_counters:
+            m.d.sync += [
+                self.candidate.eq(candidates.any() | bypass_candidate),
+                self.pre_rejections.eq(Cat(
+                    int_reject.any(), fp_reject.any(),
+                    mem_reject.any() | (bypass_candidate & dec_mem_blocked))),
+            ]
 
         with m.If(bypass_candidate & ~dec_mem_blocked):
             # Let incoming uop pass through

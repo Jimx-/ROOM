@@ -5,6 +5,7 @@ from groom.async_copy import AsyncCopyCompletion, AsyncCopyDone, \
     AsyncCopyEngine
 from groom.core import Core, CoreDebug
 from groom.ctrl import GroomController
+from groom.perf import CLUSTER_EVENTS, CORE_EVENTS, snapshot_events
 from groom.raster import RasterUnit
 
 from roomsoc.interconnect import tilelink as tl
@@ -23,6 +24,7 @@ class HasClusterParams:
         self.cluster_bits = Shape.cast(range(self.num_clusters + 1)).width
 
         self.core_params = params['core_params']
+        self.perf_counters = self.core_params.get('perf_counters', False)
         self.l2cache_params = params['l2cache_params']
 
         self.io_regions = params['io_regions']
@@ -44,6 +46,11 @@ class Cluster(HasClusterParams, Elaboratable):
         self.raster_enable = Signal()
 
         self.busy = Signal()
+        if self.perf_counters:
+            self.perf_running = Signal()
+            count = self.num_cores * len(CORE_EVENTS) + len(CLUSTER_EVENTS)
+            self.perf_snapshots = [Signal(64, name=f'perf_snapshot{i}')
+                                   for i in range(count)]
 
         self.raster_tile_count = Signal(16)
         self.raster_tile_addr = Signal(32)
@@ -151,6 +158,13 @@ class Cluster(HasClusterParams, Elaboratable):
             cores.append(core)
 
             m.d.comb += core.reset_vector.eq(self.reset_vector)
+
+            if self.perf_counters:
+                offset = i * len(CORE_EVENTS)
+                snapshot_events(
+                    m, core.perf_events,
+                    self.perf_snapshots[offset:offset + len(CORE_EVENTS)],
+                    self.perf_running)
 
             if self.sim_debug:
                 m.d.comb += self.core_debug[i].eq(core.core_debug)
@@ -340,6 +354,17 @@ class Cluster(HasClusterParams, Elaboratable):
                 self.copy_busy.eq(copy_engine.busy | copy_completion.busy),
             ]
 
+        if self.perf_counters:
+            copy_events = Const(0, len(CLUSTER_EVENTS))
+            if self.use_async_copy:
+                copy_events = Cat(
+                    self.copy_busy, copy_engine.cmd.fire,
+                    copy_engine.mem_bus.a.fire, copy_engine.mem_bus.d.fire,
+                    copy_engine.done.fire)
+            snapshot_events(m, copy_events,
+                            self.perf_snapshots[-len(CLUSTER_EVENTS):],
+                            self.perf_running)
+
         #
         # Data bus arbitration
         #
@@ -408,7 +433,9 @@ class GroomWrapper(HasClusterParams, Elaboratable):
 
         self.busy = Signal()
 
-        self.ctrl = GroomController(num_clusters=self.num_clusters)
+        self.ctrl = GroomController(
+            num_clusters=self.num_clusters,
+            num_cores_per_cluster=self.num_cores if self.perf_counters else 0)
 
         self.dbus_mmio = tl.Interface(data_width=64,
                                       addr_width=32,
@@ -494,6 +521,13 @@ class GroomWrapper(HasClusterParams, Elaboratable):
             cluster = Cluster(i, cluster_params, sim_debug=self.sim_debug)
             setattr(m.submodules, f'cluster{i}', cluster)
             clusters.append(cluster)
+            if self.perf_counters:
+                stride = len(cluster.perf_snapshots)
+                m.d.comb += cluster.perf_running.eq(self.ctrl.perf_running)
+                for dest, source in zip(
+                        self.ctrl.perf_snapshots[i * stride:(i + 1) * stride],
+                        cluster.perf_snapshots):
+                    m.d.comb += dest.eq(source)
 
             if self.sim_debug:
                 core_debug.extend(cluster.core_debug)

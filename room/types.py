@@ -152,6 +152,7 @@ class HasCoreParams:
 
         if self.is_groom:
             self.n_cores = params['n_cores']
+            self.perf_counters = params.get('perf_counters', False)
             # MicroOp.lsq_wid encodes wid * K + slot.
             self.lsq_entries = params.get('lsq_entries_per_warp', 1)
             self.n_warps = params['n_warps']
