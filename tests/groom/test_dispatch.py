@@ -74,7 +74,6 @@ class DispatchIssue(HasCoreParams, Elaboratable):
             dispatcher.dec_uop.eq(self.dec_uop),
             self.dec_ready.eq(dispatcher.dec_ready),
             dispatcher.lsu_occupied.eq(0),
-            dispatcher.lsu_split_addr.eq(0),
             isb.dis_uop.eq(dispatcher.dis_uop),
             isb.dis_wid.eq(dispatcher.dis_wid),
             isb.sb_uop.eq(dispatcher.sb_uop),
@@ -618,24 +617,12 @@ class IntMemPath(HasCoreParams, Elaboratable):
                       (IssueQueueType.INT | IssueQueueType.MEM)) != 0
         if self.lsu_gate:
             dis_is_lsu = dispatcher.dis_uop.fu_type_has(FUType.MEM)
-            dis_split_sta = (
-                (dispatcher.dis_uop.opcode == UOpCode.STA)
-                & (dispatcher.dis_uop.lrs2_rtype != RegisterType.FIX))
-            lsu_dis_ready = (
-                ~dis_is_lsu
-                | ~lsu.warp_memory.bit_select(dispatcher.dis_wid, 1)
-                | (dis_split_sta
-                   & lsu.warp_split_addr.bit_select(dispatcher.dis_wid, 1)))
-            m.d.comb += [
-                dispatcher.lsu_occupied.eq(lsu.warp_memory),
-                dispatcher.lsu_split_addr.eq(lsu.warp_split_addr),
-            ]
+            lsu_dis_ready = (~dis_is_lsu
+                             | ~lsu.warp_lsq_full.bit_select(dispatcher.dis_wid, 1))
+            m.d.comb += dispatcher.lsu_occupied.eq(lsu.warp_lsq_full)
         else:
             lsu_dis_ready = Const(1)
-            m.d.comb += [
-                dispatcher.lsu_occupied.eq(0),
-                dispatcher.lsu_split_addr.eq(0),
-            ]
+            m.d.comb += dispatcher.lsu_occupied.eq(0)
 
         dis_ready = (~dis_is_int | iregread.dis_ready) & lsu_dis_ready
 

@@ -1,6 +1,6 @@
 from amaranth import *
 
-from room.consts import *
+from room.consts import FUType
 from room.types import HasCoreParams, MicroOp
 
 from roomsoc.interconnect.stream import Queue
@@ -34,10 +34,7 @@ class Dispatcher(HasCoreParams, Elaboratable):
         # Passthrough grants are checked by the existing sb_uop lookahead.
         self.head_ready = Signal(self.n_warps)
 
-        # Per-warp LSU occupancy: a warp with an allocated (or allocating)
-        # LSQ entry, and an entry still waiting for its store address.
         self.lsu_occupied = Signal(self.n_warps)
-        self.lsu_split_addr = Signal(self.n_warps)
 
     def elaborate(self, platform):
         m = Module()
@@ -70,8 +67,7 @@ class Dispatcher(HasCoreParams, Elaboratable):
             writing = dec_fire & (self.dec_wid == i)
             reading = dis_fire & (self.dis_wid == i)
 
-            going_empty = ~out_valid | (out_valid & reading
-                                        & ~queue.count.any())
+            going_empty = ~out_valid | (reading & ~queue.count.any())
             with m.If(writing):
                 m.d.comb += can_passthrough.eq(going_empty)
 
@@ -82,28 +78,6 @@ class Dispatcher(HasCoreParams, Elaboratable):
                 deq_uops[i].eq(queue.deq.bits),
             ]
 
-            # The next grantable uop of this warp: on a fire cycle the queue
-            # output follows the outgoing head, otherwise the held head.
-            head_is_lsu = Signal(name=f'head_is_lsu{i}')
-            head_split_sta = Signal(name=f'head_split_sta{i}')
-            with m.If(reading):
-                m.d.comb += [
-                    head_is_lsu.eq(deq_uops[i].fu_type_has(FUType.MEM)),
-                    head_split_sta.eq(
-                        (deq_uops[i].opcode == UOpCode.STA)
-                        & (deq_uops[i].lrs2_rtype != RegisterType.FIX)),
-                ]
-            with m.Else():
-                m.d.comb += [
-                    head_is_lsu.eq(q_out_buffer[i].fu_type_has(FUType.MEM)),
-                    head_split_sta.eq(
-                        (q_out_buffer[i].opcode == UOpCode.STA)
-                        & (q_out_buffer[i].lrs2_rtype != RegisterType.FIX)),
-                ]
-
-            mem_blocked = (head_is_lsu & self.lsu_occupied[i]
-                           & ~(head_split_sta & self.lsu_split_addr[i]))
-
             # Export the head that will occupy q_out_buffer after the next
             # edge; the scoreboard registers its readiness hint from it.
             with m.If(writing & going_empty):
@@ -113,9 +87,15 @@ class Dispatcher(HasCoreParams, Elaboratable):
             with m.Else():
                 m.d.comb += self.head_uops[i].eq(q_out_buffer[i])
 
+            head_valid = Mux(reading, queue.deq.valid, out_valid)
+            # Queue arbitration sees the existing head. Decode passthrough
+            # checks its own memory eligibility below.
+            head_is_lsu = Mux(reading, deq_uops[i].fu_type_has(FUType.MEM),
+                              q_out_buffer[i].fu_type_has(FUType.MEM))
+            mem_blocked = head_is_lsu & self.lsu_occupied[i]
+
             m.d.comb += requests[i].eq(
-                Mux(reading, queue.deq.valid, out_valid) & ~mem_blocked
-                & self.head_ready[i])
+                head_valid & ~mem_blocked & self.head_ready[i])
 
             with m.If(self.dec_wid == i):
                 m.d.comb += self.dec_ready.eq(queue.enq.ready)
@@ -152,15 +132,11 @@ class Dispatcher(HasCoreParams, Elaboratable):
                                 dis_valid_n.eq(1),
                             ]
 
-        dec_is_lsu = self.dec_uop.fu_type_has(FUType.MEM)
-        dec_split_sta = ((self.dec_uop.opcode == UOpCode.STA)
-                         & (self.dec_uop.lrs2_rtype != RegisterType.FIX))
-        dec_mem_blocked = (
-            dec_is_lsu & self.lsu_occupied.bit_select(self.dec_wid, 1)
-            & ~(dec_split_sta
-                & self.lsu_split_addr.bit_select(self.dec_wid, 1)))
+        dec_mem_blocked = (self.dec_uop.fu_type_has(FUType.MEM)
+                           & self.lsu_occupied.bit_select(self.dec_wid, 1))
+        bypass_candidate = dec_fire & can_passthrough
 
-        with m.If(dec_fire & can_passthrough & ~dec_mem_blocked):
+        with m.If(bypass_candidate & ~dec_mem_blocked):
             # Let incoming uop pass through
             m.d.comb += [
                 dis_valid_n.eq(1),

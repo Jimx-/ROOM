@@ -152,6 +152,8 @@ class HasCoreParams:
 
         if self.is_groom:
             self.n_cores = params['n_cores']
+            # MicroOp.lsq_wid encodes wid * K + slot.
+            self.lsq_entries = params.get('lsq_entries_per_warp', 1)
             self.n_warps = params['n_warps']
             self.n_threads = params['n_threads']
             self.n_barriers = params['n_barriers']
@@ -279,7 +281,7 @@ class MicroOp(HasCoreParams, Record):
                 ('tmask', self.n_threads),
                 ('stall_warp', 1),
                 ('lsq_cid', range(self.n_cores)),
-                ('lsq_wid', range(self.n_warps)),
+                ('lsq_wid', range(self.n_warps * self.lsq_entries)),
                 ('lsq_tid', range(self.n_threads)),
             ]
 

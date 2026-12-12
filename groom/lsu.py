@@ -8,10 +8,9 @@ from room.consts import *
 from room.types import HasCoreParams, MicroOp
 from room.dcache import DCacheReq, DCacheResp
 from room.lsu import LoadGen, StoreGen
-from room.mmu import PMAChecker
 from room.utils import sign_extend
 
-from roomsoc.interconnect.stream import Valid, Decoupled
+from roomsoc.interconnect.stream import Valid, Decoupled, SkidBuffer
 
 
 class LSUDebug(HasCoreParams, ValueCastable):
@@ -559,9 +558,6 @@ class LSQEntry(HasCoreParams):
         self.addr = [
             Signal(32, name=f'{name}_addr{i}') for i in range(self.n_threads)
         ]
-        self.addr_valid = Signal(name=f'{name}_addr_valid')
-        self.addr_uncacheable = Signal(self.n_threads,
-                                       name=f'{name}_addr_uncacheable')
         self.addr_is_smem = Signal(self.n_threads, name=f'{name}_addr_is_smem')
 
         self.data = [
@@ -573,21 +569,18 @@ class LSQEntry(HasCoreParams):
         self.executed = Signal(self.n_threads, name=f'{name}_executed')
         self.succeeded = Signal(self.n_threads, name=f'{name}_succeeded')
 
-    def eq(self, rhs):
-        attrs = [
-            'valid',
-            'uop',
-            'executed',
-            'succeeded',
-        ]
-        return [getattr(self, a).eq(getattr(rhs, a)) for a in attrs
-                ] + [a.eq(b) for a, b in zip(self.addr, rhs.addr)]
-
 
 class LoadStoreUnit(HasCoreParams, Elaboratable):
 
     def __init__(self, params, sim_debug=False):
         super().__init__(params)
+
+        # The ordering filter tracks a single older sibling per entry,
+        # which is only meaningful for up to two entries per warp.
+        if self.lsq_entries not in (1, 2):
+            raise ValueError(
+                'lsq_entries_per_warp must be 1 or 2, got '
+                f'{self.lsq_entries}')
 
         self.sim_debug = sim_debug
 
@@ -616,9 +609,8 @@ class LoadStoreUnit(HasCoreParams, Elaboratable):
 
         self.warp_memory = Signal(self.n_warps)
 
-        # LSQ entry allocated but still missing its store address (split
-        # store whose STD half arrived first).
-        self.warp_split_addr = Signal(self.n_warps)
+        # Every slot is resident or allocating on this edge.
+        self.warp_lsq_full = Signal(self.n_warps)
 
         if self.use_smem and self.use_async_copy:
             self.dma_req = Decoupled(SharedMemoryDMAReq, self.params)
@@ -630,6 +622,14 @@ class LoadStoreUnit(HasCoreParams, Elaboratable):
     def elaborate(self, platform):
         m = Module()
 
+        # Entry tags encode the warp followed by its slot number.
+        K = self.lsq_entries
+        n_entries = self.n_warps * K
+        slot_bits = (K - 1).bit_length()  # No slot bits for a single entry.
+
+        def entry_index(wid, slot):
+            return Cat(Const(slot, slot_bits), wid)
+
         if self.use_smem:
             smem = m.submodules.smem = SharedMemory(self.params)
 
@@ -640,184 +640,205 @@ class LoadStoreUnit(HasCoreParams, Elaboratable):
                 ]
 
         lsq = Array(
-            LSQEntry(self.params, name=f'lsq{i}') for i in range(self.n_warps))
+            LSQEntry(self.params, name=f'lsq{i}') for i in range(n_entries))
 
-        # Include requests allocating an LSQ entry on this edge so that an
-        # idle-barrier bypass cannot race an older memory instruction.
-        m.d.comb += self.warp_memory.eq(
-            Cat(lsq[w].valid
-                | (self.exec_req.fire & (self.exec_req.bits.wid == w))
-                | (self.fp_std.fire & (self.fp_std.bits.wid == w))
-                for w in range(self.n_warps)))
+        # Register the AGU output before the LSQ allocation and memory ports.
+        req_port = self.exec_req
+        entry_buf = m.submodules.entry_buf = SkidBuffer(
+            ExecResp, self.xlen, self.params)
+        m.d.comb += req_port.connect(entry_buf.enq)
+        exec_req = entry_buf.deq
 
-        m.d.comb += self.warp_split_addr.eq(
-            Cat(lsq[w].valid & ~lsq[w].addr_valid
-                for w in range(self.n_warps)))
+        # The skid slot is occupied exactly while the input is backpressured.
+        # Track its warp so barriers also see requests behind a stalled head.
+        skid_wid = Signal(range(self.n_warps))
+        with m.If(req_port.fire & exec_req.valid & ~exec_req.ready):
+            m.d.sync += skid_wid.eq(req_port.bits.wid)
 
-        s0_tlb_uncacheable = Signal(self.n_threads)
-        for w in range(self.n_threads):
-            pma = PMAChecker(self.params)
-            setattr(m.submodules, f'pma{w}', pma)
+        req_slots = [lsq[entry_index(exec_req.bits.wid, s)] for s in range(K)]
 
+        # Only the address port allocates. FP data waits for its address,
+        # so at most one store per warp can be waiting for data.
+        is_split_sta = exec_req.bits.uop.is_sta & ~exec_req.bits.uop.is_std
+        is_serial = (exec_req.bits.uop.is_amo | exec_req.bits.uop.is_fence
+                     | exec_req.bits.uop.is_fencei)
+        occupied = Cat(*[e.valid for e in req_slots])
+        pending_store = Cat(*[e.valid & e.uop.uses_stq & ~e.data_valid
+                              for e in req_slots]).any()
+        can_allocate = (~occupied.all() & ~(is_split_sta & pending_store)
+                        & ~(is_serial & occupied.any()))
+        m.d.comb += exec_req.ready.eq(~exec_req.valid | can_allocate)
+
+        # Pick slot zero whenever it is free. With two slots, the most
+        # recently allocated slot is younger while both are resident.
+        alloc_e = Signal(range(n_entries))
+        m.d.comb += alloc_e.eq(Cat(occupied[:slot_bits], exec_req.bits.wid))
+        if K > 1:
+            younger_slot = Signal(self.n_warps)
+            with m.If(exec_req.fire):
+                m.d.sync += younger_slot.bit_select(exec_req.bits.wid, 1).eq(
+                    alloc_e[0])
+
+        # Barriers must see a request from issue through both buffer
+        # slots, even while another warp stalls at allocation.
+        for w in range(self.n_warps):
+            in_transit = ((req_port.fire & (req_port.bits.wid == w))
+                          | (exec_req.valid & (exec_req.bits.wid == w))
+                          | (~req_port.ready & (skid_wid == w)))
+            slots = range(w * K, (w + 1) * K)
+            resident = Cat(*[lsq[i].valid for i in slots])
+            allocating = Cat(*[exec_req.fire & (alloc_e == i) for i in slots])
             m.d.comb += [
-                pma.paddr.eq(self.exec_req.bits.addr[w]),
-                s0_tlb_uncacheable[w].eq(~pma.resp.cacheable),
+                self.warp_memory[w].eq(in_transit | resident.any()),
+                self.warp_lsq_full[w].eq((resident | allocating).all()),
             ]
 
         s0_addr_is_smem = Signal(self.n_threads)
         if self.use_smem:
             for w in range(self.n_threads):
-                with m.If((self.exec_req.bits.addr[w] >= self.smem_base)
-                          & (self.exec_req.bits.addr[w] < (self.smem_base +
+                with m.If((exec_req.bits.addr[w] >= self.smem_base)
+                          & (exec_req.bits.addr[w] < (self.smem_base +
                                                            self.smem_size))):
                     m.d.comb += s0_addr_is_smem[w].eq(1)
 
-        m.d.comb += self.exec_req.ready.eq(1)
-        with m.If(self.exec_req.valid):
-            m.d.comb += self.exec_req.ready.eq(
-                ~lsq[self.exec_req.bits.wid].valid
-                | (self.exec_req.bits.uop.is_sta
-                   & ~self.exec_req.bits.uop.is_std
-                   & ~lsq[self.exec_req.bits.wid].addr_valid))
+        with m.If(exec_req.fire):
+            m.d.sync += [
+                lsq[alloc_e].valid.eq(1),
+                lsq[alloc_e].uop.eq(exec_req.bits.uop),
+                lsq[alloc_e].uop.lsq_wid.eq(alloc_e),
+                lsq[alloc_e].executed.eq(0),
+                lsq[alloc_e].succeeded.eq(0),
+                Cat(*lsq[alloc_e].addr).eq(Cat(*exec_req.bits.addr)),
+            ]
 
-            with m.If(self.exec_req.fire):
+            if self.use_smem:
+                m.d.sync += lsq[alloc_e].addr_is_smem.eq(
+                    s0_addr_is_smem)
+
+            with m.If(exec_req.bits.uop.is_std):
                 m.d.sync += [
-                    lsq[self.exec_req.bits.wid].valid.eq(1),
-                    lsq[self.exec_req.bits.wid].uop.eq(self.exec_req.bits.uop),
-                    lsq[self.exec_req.bits.wid].uop.lsq_wid.eq(
-                        self.exec_req.bits.wid),
-                    lsq[self.exec_req.bits.wid].executed.eq(0),
-                    lsq[self.exec_req.bits.wid].succeeded.eq(0),
-                    lsq[self.exec_req.bits.wid].addr_uncacheable.eq(
-                        s0_tlb_uncacheable),
-                    Cat(*lsq[self.exec_req.bits.wid].addr).eq(
-                        Cat(*self.exec_req.bits.addr)),
-                    lsq[self.exec_req.bits.wid].addr_valid.eq(1),
+                    Cat(*lsq[alloc_e].data).eq(
+                        Cat(*exec_req.bits.data)),
+                    lsq[alloc_e].data_valid.eq(1),
                 ]
-
-                if self.use_smem:
-                    m.d.sync += lsq[self.exec_req.bits.wid].addr_is_smem.eq(
-                        s0_addr_is_smem)
-
-                with m.If(self.exec_req.bits.uop.is_std):
-                    m.d.sync += [
-                        Cat(*lsq[self.exec_req.bits.wid].data).eq(
-                            Cat(*self.exec_req.bits.data)),
-                        lsq[self.exec_req.bits.wid].data_valid.eq(1),
-                    ]
 
         if self.sim_debug:
             m.d.comb += [
-                self.lsu_debug.valid.eq(self.exec_req.fire),
-                self.lsu_debug.bits.wid.eq(self.exec_req.bits.wid),
-                self.lsu_debug.bits.uop_id.eq(self.exec_req.bits.uop.uop_id),
-                self.lsu_debug.bits.tmask.eq(self.exec_req.bits.uop.tmask),
-                self.lsu_debug.bits.opcode.eq(self.exec_req.bits.uop.opcode),
+                self.lsu_debug.valid.eq(exec_req.fire),
+                self.lsu_debug.bits.wid.eq(exec_req.bits.wid),
+                self.lsu_debug.bits.uop_id.eq(exec_req.bits.uop.uop_id),
+                self.lsu_debug.bits.tmask.eq(exec_req.bits.uop.tmask),
+                self.lsu_debug.bits.opcode.eq(exec_req.bits.uop.opcode),
                 self.lsu_debug.bits.data_valid.eq(
-                    self.exec_req.bits.uop.is_std),
+                    exec_req.bits.uop.is_std),
                 self.lsu_debug.bits.mem_size.eq(
-                    self.exec_req.bits.uop.mem_size),
-                self.lsu_debug.bits.lrs1.eq(self.exec_req.bits.uop.lrs1),
-                self.lsu_debug.bits.lrs2.eq(self.exec_req.bits.uop.lrs2),
+                    exec_req.bits.uop.mem_size),
+                self.lsu_debug.bits.lrs1.eq(exec_req.bits.uop.lrs1),
+                self.lsu_debug.bits.lrs2.eq(exec_req.bits.uop.lrs2),
             ]
 
             for w in range(self.n_threads):
                 m.d.comb += [
                     self.lsu_debug.bits.addr[w].eq(
-                        sign_extend(self.exec_req.bits.addr[w], self.xlen)),
-                    self.lsu_debug.bits.data[w].eq(self.exec_req.bits.data[w]),
+                        sign_extend(exec_req.bits.addr[w], self.xlen)),
+                    self.lsu_debug.bits.data[w].eq(exec_req.bits.data[w]),
                 ]
 
-        m.d.comb += self.fp_std.ready.eq(1)
-        with m.If(self.fp_std.valid):
-            m.d.comb += self.fp_std.ready.eq(
-                (lsq[self.fp_std.bits.wid].valid
-                 & lsq[self.fp_std.bits.wid].uop.fp_valid
-                 & lsq[self.fp_std.bits.wid].uop.uses_stq
-                 & ~lsq[self.fp_std.bits.wid].data_valid)
-                | (self.exec_req.fire & self.exec_req.bits.uop.fp_valid
-                   & self.exec_req.bits.uop.uses_stq
-                   & ~self.exec_req.bits.uop.is_std
-                   & (self.exec_req.bits.wid == self.fp_std.bits.wid)))
+        # FP data fills a waiting store, or the address allocating now.
+        fp_fill_e = Signal(range(n_entries))
+        m.d.comb += fp_fill_e.eq(alloc_e)
+        fp_waiting = []
+        for s in range(K):
+            idx = entry_index(self.fp_std.bits.wid, s)
+            e = lsq[idx]
+            waiting = e.valid & e.uop.fp_valid & e.uop.uses_stq & ~e.data_valid
+            fp_waiting.append(waiting)
+            with m.If(waiting):
+                m.d.comb += fp_fill_e.eq(idx)
 
-            with m.If(self.fp_std.fire):
-                m.d.sync += [
-                    lsq[self.fp_std.bits.wid].valid.eq(1),
-                    Cat(*lsq[self.fp_std.bits.wid].data).eq(
-                        Cat(*self.fp_std.bits.data)),
-                    lsq[self.fp_std.bits.wid].data_valid.eq(1),
-                ]
+        fp_allocating = (exec_req.fire & exec_req.bits.uop.fp_valid
+                         & exec_req.bits.uop.uses_stq & ~exec_req.bits.uop.is_std
+                         & (exec_req.bits.wid == self.fp_std.bits.wid))
+        m.d.comb += self.fp_std.ready.eq(
+            ~self.fp_std.valid | Cat(*fp_waiting, fp_allocating).any())
+
+        with m.If(self.fp_std.fire):
+            m.d.sync += [
+                Cat(*lsq[fp_fill_e].data).eq(Cat(*self.fp_std.bits.data)),
+                lsq[fp_fill_e].data_valid.eq(1),
+            ]
 
         s0_block_req = Array(
             Signal(self.n_threads, name=f's0_block_req{i}')
-            for i in range(self.n_warps))
+            for i in range(n_entries))
         s1_block_req = Array(
             Signal(self.n_threads, name=f's1_block_req{i}')
-            for i in range(self.n_warps))
+            for i in range(n_entries))
         s2_block_req = Array(
             Signal(self.n_threads, name=f's2_block_req{i}')
-            for i in range(self.n_warps))
+            for i in range(n_entries))
         for a, b in zip(s1_block_req, s0_block_req):
             m.d.sync += a.eq(b)
         for a, b in zip(s2_block_req, s1_block_req):
             m.d.sync += a.eq(b)
 
-        lsq_wakeup_valid = Signal(self.n_warps)
-        for w in range(self.n_warps):
-            block = ~(lsq[w].uop.tmask
-                      & ~(s0_block_req[w] | s1_block_req[w])).any()
-            m.d.comb += lsq_wakeup_valid[w].eq(lsq[w].valid & ~block)
+        def conflicts(older, younger):
+            # Only lanes active in both instructions can alias in a warp.
+            overlap = Cat(*[
+                older.uop.tmask[t] & younger.uop.tmask[t]
+                & (older.addr[t][2:] == younger.addr[t][2:])
+                for t in range(self.n_threads)
+            ]).any()
+            return older.valid & (older.uop.is_amo | older.uop.is_fence
+                                  | older.uop.is_fencei | overlap)
 
-        lsq_wakeup_idx = Signal(range(self.n_warps))
+        lsq_order_block = Signal(n_entries)
+        if K > 1:
+            for i, entry in enumerate(lsq):
+                sibling = lsq[i ^ 1]
+                m.d.comb += lsq_order_block[i].eq(
+                    (younger_slot[i // K] == i % K) & conflicts(sibling, entry))
+
+        lsq_wakeup_valid = Signal(n_entries)
+        for e_ in range(n_entries):
+            block = ~(lsq[e_].uop.tmask
+                      & ~(s0_block_req[e_] | s1_block_req[e_])).any()
+            m.d.comb += lsq_wakeup_valid[e_].eq(
+                lsq[e_].valid & ~block & ~lsq_order_block[e_])
+
+        lsq_wakeup_idx = Signal(range(n_entries))
         lsq_wakeup_e = lsq[lsq_wakeup_idx]
         with m.Switch(lsq_wakeup_idx):
-            for i in range(self.n_warps):
+            for i in range(n_entries):
                 with m.Case(i):
                     for pred in reversed(range(i)):
                         with m.If(lsq_wakeup_valid[pred]):
                             m.d.sync += lsq_wakeup_idx.eq(pred)
-                    for succ in reversed(range(i + 1, self.n_warps)):
+                    for succ in reversed(range(i + 1, n_entries)):
                         with m.If(lsq_wakeup_valid[succ]):
                             m.d.sync += lsq_wakeup_idx.eq(succ)
 
-        can_fire_incoming = Signal()
+        # A fused store takes the fast path only when alone. A load may
+        # issue immediately if it does not conflict with a resident entry.
+        incoming = Signal()
+        fast_path = exec_req.fire & (exec_req.bits.uop.is_sta == exec_req.bits.uop.is_std)
+        if K > 1:
+            blocked = Cat(*[conflicts(e, exec_req.bits) for e in req_slots])
+            fast_path &= ~Mux(exec_req.bits.uop.is_sta, occupied.any(), blocked.any())
+        m.d.comb += incoming.eq(fast_path)
+
+        # A partial retry must exclude lanes accepted in either pipeline
+        # stage, including the cycle before executed is updated.
+        retry_lanes = Signal(self.n_threads)
+        m.d.comb += retry_lanes.eq(
+            lsq_wakeup_e.uop.tmask & ~lsq_wakeup_e.executed
+            & ~lsq_wakeup_e.succeeded & ~s1_block_req[lsq_wakeup_idx]
+            & ~s2_block_req[lsq_wakeup_idx])
         can_fire_wakeup = Signal()
-
-        m.d.comb += [
-            can_fire_incoming.eq(self.exec_req.fire
-                                 & ~(self.exec_req.bits.uop.is_sta
-                                     ^ self.exec_req.bits.uop.is_std)),
-            can_fire_wakeup.eq(
-                lsq_wakeup_e.valid
-                & (lsq_wakeup_e.uop.tmask
-                   & ~lsq_wakeup_e.executed
-                   & ~lsq_wakeup_e.succeeded
-                   & ~(s1_block_req[lsq_wakeup_idx]
-                       | s2_block_req[lsq_wakeup_idx])).any()
-                & (~lsq_wakeup_e.uop.uses_stq
-                   | (lsq_wakeup_e.addr_valid & lsq_wakeup_e.data_valid))),
-        ]
-
-        s0_executing = Array(
-            Signal(self.n_threads, name=f's0_executing{i}')
-            for i in range(self.n_warps))
-        s1_executing = Array(
-            Signal(self.n_threads, name=f's1_executing{i}')
-            for i in range(self.n_warps))
-        s1_set_executed = Array(
-            Signal(self.n_threads, name=f's1_set_executed({i})')
-            for i in range(self.n_warps))
-        for a, b in zip(s1_executing, s0_executing):
-            m.d.sync += a.eq(b)
-        for a, b in zip(s1_set_executed, s1_executing):
-            m.d.comb += a.eq(b)
-
-        will_fire_incoming = Signal()
-        will_fire_wakeup = Signal()
-        m.d.comb += [
-            will_fire_incoming.eq(can_fire_incoming),
-            will_fire_wakeup.eq(can_fire_wakeup & ~will_fire_incoming),
-        ]
+        m.d.comb += can_fire_wakeup.eq(
+            lsq_wakeup_e.valid & retry_lanes.any()
+            & ~lsq_order_block.bit_select(lsq_wakeup_idx, 1)
+            & (~lsq_wakeup_e.uop.uses_stq | lsq_wakeup_e.data_valid))
 
         #
         # Memory access
@@ -837,30 +858,26 @@ class LoadStoreUnit(HasCoreParams, Elaboratable):
                 dmem_req.bits.data.eq(store_gen.data_out),
             ]
 
-            with m.If(will_fire_incoming):
+            with m.If(incoming):
                 m.d.comb += [
-                    dmem_req.valid.eq(self.exec_req.bits.uop.tmask[w]),
-                    dmem_req.bits.uop.eq(self.exec_req.bits.uop),
-                    dmem_req.bits.uop.lsq_wid.eq(self.exec_req.bits.wid),
+                    dmem_req.valid.eq(exec_req.bits.uop.tmask[w]),
+                    dmem_req.bits.uop.eq(exec_req.bits.uop),
+                    dmem_req.bits.uop.lsq_wid.eq(alloc_e),
                     dmem_req.bits.uop.lsq_tid.eq(w),
-                    dmem_req.bits.addr.eq(self.exec_req.bits.addr[w]),
-                    store_data.eq(self.exec_req.bits.data[w]),
+                    dmem_req.bits.addr.eq(exec_req.bits.addr[w]),
+                    store_data.eq(exec_req.bits.data[w]),
                     dmem_is_smem.eq(s0_addr_is_smem[w]),
-                    s0_executing[self.exec_req.bits.wid][w].eq(dmem_req.fire),
-                    s0_block_req[self.exec_req.bits.wid][w].eq(dmem_req.fire),
+                    s0_block_req[alloc_e][w].eq(dmem_req.fire),
                 ]
 
-            with m.Elif(will_fire_wakeup):
+            with m.Elif(can_fire_wakeup):
                 m.d.comb += [
-                    dmem_req.valid.eq(lsq_wakeup_e.uop.tmask[w]
-                                      & ~lsq_wakeup_e.executed[w]
-                                      & ~lsq_wakeup_e.succeeded[w]),
+                    dmem_req.valid.eq(retry_lanes[w]),
                     dmem_req.bits.uop.eq(lsq_wakeup_e.uop),
                     dmem_req.bits.uop.lsq_tid.eq(w),
                     dmem_req.bits.addr.eq(lsq_wakeup_e.addr[w]),
                     store_data.eq(lsq_wakeup_e.data[w]),
                     dmem_is_smem.eq(lsq_wakeup_e.addr_is_smem[w]),
-                    s0_executing[lsq_wakeup_idx][w].eq(dmem_req.fire),
                     s0_block_req[lsq_wakeup_idx][w].eq(dmem_req.fire),
                 ]
 
@@ -872,93 +889,60 @@ class LoadStoreUnit(HasCoreParams, Elaboratable):
                         self.dcache_req[w].valid.eq(0),
                     ]
 
-        for i in range(self.n_warps):
-            with m.If(s1_set_executed[i].any()):
+        for i in range(n_entries):
+            with m.If(s1_block_req[i].any()):
                 m.d.sync += lsq[i].executed.eq(lsq[i].executed
-                                               | s1_set_executed[i])
+                                               | s1_block_req[i])
 
         #
         # Writeback
         #
 
         for w in range(self.n_threads):
-            with m.If(self.dcache_nack[w].valid):
-                lsq_wid = self.dcache_nack[w].bits.uop.lsq_wid
-
-                with m.Switch(self.dcache_nack[w].bits.uop.lsq_tid):
-                    for t in range(self.n_threads):
-                        with m.Case(t):
-                            m.d.sync += lsq[lsq_wid].executed[t].eq(0)
-
-            with m.If(self.dcache_resp[w].valid):
-                lsq_wid = self.dcache_resp[w].bits.uop.lsq_wid
-
-                with m.Switch(self.dcache_resp[w].bits.uop.lsq_tid):
-                    for t in range(self.n_threads):
-                        with m.Case(t):
-                            m.d.sync += lsq[lsq_wid].succeeded[t].eq(1)
-                            with m.If(lsq[lsq_wid].uop.is_load):
-                                m.d.sync += lsq[lsq_wid].data[t].eq(
-                                    self.dcache_resp[w].bits.data)
-
+            ports = [(self.dcache_nack[w], self.dcache_resp[w])]
             if self.use_smem:
-                with m.If(smem.nack[w].valid):
-                    lsq_wid = smem.nack[w].bits.uop.lsq_wid
+                ports.append((smem.nack[w], smem.resp[w]))
 
-                    with m.Switch(smem.nack[w].bits.uop.lsq_tid):
+            for nack, resp in ports:
+                with m.If(nack.valid):
+                    entry = lsq[nack.bits.uop.lsq_wid]
+                    with m.Switch(nack.bits.uop.lsq_tid):
                         for t in range(self.n_threads):
                             with m.Case(t):
-                                m.d.sync += lsq[lsq_wid].executed[t].eq(0)
+                                m.d.sync += entry.executed[t].eq(0)
 
-                with m.If(smem.resp[w].valid):
-                    lsq_wid = smem.resp[w].bits.uop.lsq_wid
-
-                    with m.Switch(smem.resp[w].bits.uop.lsq_tid):
+                with m.If(resp.valid):
+                    entry = lsq[resp.bits.uop.lsq_wid]
+                    with m.Switch(resp.bits.uop.lsq_tid):
                         for t in range(self.n_threads):
                             with m.Case(t):
-                                m.d.sync += lsq[lsq_wid].succeeded[t].eq(1)
-                                with m.If(lsq[lsq_wid].uop.is_load):
-                                    m.d.sync += lsq[lsq_wid].data[t].eq(
-                                        smem.resp[w].bits.data)
+                                m.d.sync += entry.succeeded[t].eq(1)
+                                with m.If(entry.uop.is_load):
+                                    m.d.sync += entry.data[t].eq(resp.bits.data)
 
         #
         # Commit
         #
-        for w in reversed(range(self.n_warps)):
-            with m.If(lsq[w].valid & (lsq[w].uop.tmask == lsq[w].succeeded)):
-                with m.If(lsq[w].uop.uses_ldq):
-                    m.d.comb += [
-                        self.exec_iresp.valid.eq(
-                            lsq[w].uop.dst_rtype == RegisterType.FIX),
-                        self.exec_iresp.bits.wid.eq(w),
-                        self.exec_iresp.bits.uop.eq(lsq[w].uop),
-                        Cat(*self.exec_iresp.bits.data).eq(Cat(*lsq[w].data)),
-                        self.exec_fresp.valid.eq(
-                            lsq[w].uop.dst_rtype == RegisterType.FLT),
-                        self.exec_fresp.bits.wid.eq(w),
-                        self.exec_fresp.bits.uop.eq(lsq[w].uop),
-                        Cat(*self.exec_fresp.bits.data).eq(Cat(*lsq[w].data)),
-                    ]
+        responses = [(self.exec_iresp, RegisterType.FIX),
+                     (self.exec_fresp, RegisterType.FLT)]
+        for i in reversed(range(n_entries)):
+            entry = lsq[i]
+            with m.If(entry.valid & (entry.uop.tmask == entry.succeeded)):
+                with m.If(entry.uop.uses_ldq):
+                    for resp, rtype in responses:
+                        m.d.comb += [
+                            resp.valid.eq(entry.uop.dst_rtype == rtype),
+                            resp.bits.wid.eq(i // K),
+                            resp.bits.uop.eq(entry.uop),
+                            Cat(*resp.bits.data).eq(Cat(*entry.data)),
+                        ]
+                with m.If(entry.uop.uses_stq):
+                    m.d.sync += [entry.valid.eq(0), entry.data_valid.eq(0)]
 
-                with m.If(lsq[w].uop.uses_stq):
-                    m.d.sync += [
-                        lsq[w].valid.eq(0),
-                        lsq[w].addr_valid.eq(0),
-                        lsq[w].data_valid.eq(0),
-                    ]
-
-        with m.If(self.exec_iresp.fire):
-            m.d.sync += [
-                lsq[self.exec_iresp.bits.wid].valid.eq(0),
-                lsq[self.exec_iresp.bits.wid].addr_valid.eq(0),
-                lsq[self.exec_iresp.bits.wid].data_valid.eq(0),
-            ]
-
-        with m.If(self.exec_fresp.fire):
-            m.d.sync += [
-                lsq[self.exec_fresp.bits.wid].valid.eq(0),
-                lsq[self.exec_fresp.bits.wid].addr_valid.eq(0),
-                lsq[self.exec_fresp.bits.wid].data_valid.eq(0),
-            ]
+        # The stored uop carries the exact entry tag, including the slot.
+        for resp, _ in responses:
+            with m.If(resp.fire):
+                entry = lsq[resp.bits.uop.lsq_wid]
+                m.d.sync += [entry.valid.eq(0), entry.data_valid.eq(0)]
 
         return m
