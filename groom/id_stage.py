@@ -239,6 +239,12 @@ class DecodeUnit(HasCoreParams, Elaboratable):
         with m.Else():
             m.d.comb += self.out_uop.eq(decoder.out_uop)
 
+        # GROOM's ALU, jump and CSR results all win the next writeback.
+        fu_type = self.out_uop.fu_type
+        m.d.comb += self.out_uop.bypassable.eq(
+            (fu_type == FUType.ALU) | (fu_type == FUType.JMP)
+            | (fu_type == FUType.CSR))
+
         return m
 
 

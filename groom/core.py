@@ -201,7 +201,7 @@ class Core(HasCoreParams, Elaboratable):
         for i in range(self.n_warps):
             m.d.comb += scoreboard.head_uops[i].eq(dispatcher.head_uops[i])
 
-        fp_sb_ready = fp_pipeline.sb_ready if self.use_fpu else 1
+        fp_sb_ready = fp_pipeline.sb_ready if self.use_fpu else Const(1)
         sb_ready = scoreboard.dis_ready & fp_sb_ready
 
         fp_head_ready = (fp_pipeline.head_ready if self.use_fpu else Const(
@@ -386,19 +386,35 @@ class Core(HasCoreParams, Elaboratable):
                 & (wb_req.bits.uop.dst_rtype == RegisterType.FIX)),
             scoreboard.wakeup.bits.wid.eq(wb_req.bits.wid),
             scoreboard.wakeup.bits.ldst.eq(wb_req.bits.uop.ldst),
+            # Result-time wakeup: deterministic-latency integer
+            # producers (ALU/JMP/CSR) always win the writeback bus one
+            # cycle after their exec request fires, so a dependent may
+            # be released that early.
+            scoreboard.early_wakeup.valid.eq(
+                exec_unit.req.fire & exec_unit.req.bits.uop.bypassable
+                & exec_unit.req.bits.uop.rf_wen()
+                & (exec_unit.req.bits.uop.dst_rtype
+                   == RegisterType.FIX)),
+            scoreboard.early_wakeup.bits.wid.eq(
+                exec_unit.req.bits.wid),
+            scoreboard.early_wakeup.bits.ldst.eq(
+                exec_unit.req.bits.uop.ldst),
+            iregread.bypass.valid.eq(wb_req.valid & wb_req.bits.uop.rf_wen()),
+            iregread.bypass.bits.eq(wb_req.bits),
         ]
-
+        # Register write, forwarding and debug must see the same CSR data.
         for i, wp in enumerate(iregfile.write_ports):
+            data = Mux(wb_req.bits.uop.csr_cmd != CSRCommand.X,
+                       csr_port.r_data.word_select(i, self.xlen),
+                       wb_req.bits.data[i])
             m.d.comb += [
-                wp.valid.eq(wb_req.valid & wb_req.bits.uop.rf_wen()
-                            & (wb_req.bits.uop.dst_rtype == RegisterType.FIX)
-                            & wb_req.bits.uop.tmask[i]),
+                wp.valid.eq(scoreboard.wakeup.valid & wb_req.bits.uop.tmask[i]),
                 wp.bits.addr.eq(Cat(wb_req.bits.uop.ldst, wb_req.bits.wid)),
-                wp.bits.data.eq(
-                    Mux(wb_req.bits.uop.csr_cmd != CSRCommand.X,
-                        csr_port.r_data[i * self.xlen:(i + 1) * self.xlen],
-                        wb_req.bits.data[i])),
+                wp.bits.data.eq(data),
+                iregread.bypass.bits.data[i].eq(data),
             ]
+            if self.sim_debug:
+                m.d.comb += self.core_debug.wb_debug.bits.data[i].eq(data)
 
         if self.sim_debug:
             m.d.comb += [
@@ -409,10 +425,5 @@ class Core(HasCoreParams, Elaboratable):
                 self.core_debug.wb_debug.bits.tmask.eq(wb_req.bits.uop.tmask),
                 self.core_debug.wb_debug.bits.ldst.eq(wb_req.bits.uop.ldst),
             ]
-            for w in range(self.n_threads):
-                m.d.comb += self.core_debug.wb_debug.bits.data[w].eq(
-                    Mux(wb_req.bits.uop.csr_cmd != CSRCommand.X,
-                        csr_port.r_data[w * self.xlen:(w + 1) * self.xlen],
-                        wb_req.bits.data[w]))
 
         return m

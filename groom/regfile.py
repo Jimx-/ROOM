@@ -2,13 +2,13 @@ from amaranth import *
 from amaranth import tracer
 from amaranth.hdl.ast import ValueCastable
 
-from groom.fu import ExecReq
+from groom.fu import ExecReq, ExecResp
 
 from room.consts import *
 from room.types import HasCoreParams, MicroOp
 from room.regfile import RFReadPort, RFWritePort, RegReadDecoder as CommonDecoder, FPRegReadDecoder
 
-from roomsoc.interconnect.stream import Decoupled, SkidBuffer
+from roomsoc.interconnect.stream import Decoupled, SkidBuffer, Valid
 
 
 class WritebackDebug(HasCoreParams, ValueCastable):
@@ -191,90 +191,52 @@ class RegisterRead(HasCoreParams, Elaboratable):
 
         self.exec_req = Decoupled(ExecReq, reg_width, self.params)
 
+        # In-flight writeback forwarded into the register read: lets a
+        # dependent released by the early wakeup read the producer's value
+        # off the writeback bus in the cycle before the regfile write
+        # lands. Driven from the core's writeback bus; the per-thread
+        # tmask gates each lane exactly like the regfile write port.
+        self.bypass = Valid(ExecResp, reg_width, self.params)
+
     def elaborate(self, platform):
         m = Module()
 
-        rrd_wid = Signal.like(self.dis_wid)
-        rrd_uop = MicroOp(self.params)
-        rrd_valid = Signal()
-
         dec = m.submodules.decoder = RegReadDecoder(self.params)
         m.d.comb += [
-            rrd_wid.eq(self.dis_wid),
             dec.dis_uop.eq(self.dis_uop),
             dec.dis_valid.eq(self.dis_valid),
-            rrd_uop.eq(dec.rrd_uop),
-            rrd_valid.eq(dec.rrd_valid),
         ]
-
-        rrd_rs1_data = [
-            Signal(self.data_width, name=f'rrd{i}_rs1_data')
-            for i in range(self.n_threads)
-        ]
-        rrd_rs2_data = [
-            Signal(self.data_width, name=f'rrd{i}_rs2_data')
-            for i in range(self.n_threads)
-        ]
-        rrd_rs3_data = [
-            Signal(self.data_width, name=f'rrd{i}_rs3_data')
-            for i in range(self.n_threads)
-        ]
-
-        idx = 0
-        for nrps, rs1_data, rs2_data, rs3_data in zip(self.rports_array,
-                                                      rrd_rs1_data,
-                                                      rrd_rs2_data,
-                                                      rrd_rs3_data):
-            if nrps > 0:
-                m.d.comb += [
-                    self.read_ports[idx].addr.eq(Cat(rrd_uop.lrs1, rrd_wid))
-                ]
-            if nrps > 1:
-                m.d.comb += [
-                    self.read_ports[idx + 1].addr.eq(Cat(
-                        rrd_uop.lrs2, rrd_wid))
-                ]
-            if nrps > 2:
-                m.d.comb += [
-                    self.read_ports[idx + 2].addr.eq(Cat(
-                        rrd_uop.lrs3, rrd_wid))
-                ]
-
-            if nrps > 0:
-                m.d.comb += rs1_data.eq(
-                    Mux((rrd_uop.lrs1 == 0) &
-                        (rrd_uop.lrs1_rtype == RegisterType.FIX), 0,
-                        self.read_ports[idx].data))
-            if nrps > 1:
-                m.d.comb += rs2_data.eq(
-                    Mux((rrd_uop.lrs2 == 0) &
-                        (rrd_uop.lrs2_rtype == RegisterType.FIX), 0,
-                        self.read_ports[idx + 1].data))
-            if nrps > 2:
-                m.d.comb += rs3_data.eq(
-                    Mux((rrd_uop.lrs3 == 0) &
-                        (rrd_uop.lrs3_rtype == RegisterType.FIX), 0,
-                        self.read_ports[idx + 2].data))
-
-            idx += nrps
-
+        rrd_uop = dec.rrd_uop
+        rrd_wid = self.dis_wid
         rrd_req = ExecReq(self.data_width, self.params)
-        m.d.comb += [
-            rrd_req.uop.eq(rrd_uop),
-            rrd_req.wid.eq(rrd_wid),
+        m.d.comb += [rrd_req.uop.eq(rrd_uop), rrd_req.wid.eq(rrd_wid)]
+
+        sources = [
+            (rrd_uop.lrs1, rrd_uop.lrs1_rtype, rrd_req.rs1_data),
+            (rrd_uop.lrs2, rrd_uop.lrs2_rtype, rrd_req.rs2_data),
+            (rrd_uop.lrs3, rrd_uop.lrs3_rtype, rrd_req.rs3_data),
         ]
-        for l, r in zip(rrd_req.rs1_data, rrd_rs1_data):
-            m.d.comb += l.eq(r)
-        for l, r in zip(rrd_req.rs2_data, rrd_rs2_data):
-            m.d.comb += l.eq(r)
-        for l, r in zip(rrd_req.rs3_data, rrd_rs3_data):
-            m.d.comb += l.eq(r)
+        byp = self.bypass
+        same_warp = byp.valid & (byp.bits.wid == rrd_wid)
+        idx = 0
+        for t, nrps in enumerate(self.rports_array):
+            for i, (reg, rtype, data) in enumerate(sources[:nrps]):
+                port = self.read_ports[idx + i]
+                zero = (reg == 0) & (rtype == RegisterType.FIX)
+                forward = (same_warp & byp.bits.uop.tmask[t]
+                           & (byp.bits.uop.ldst == reg)
+                           & (byp.bits.uop.dst_rtype == rtype))
+                m.d.comb += [
+                    port.addr.eq(Cat(reg, rrd_wid)),
+                    data[t].eq(Mux(zero, 0, Mux(forward, byp.bits.data[t], port.data))),
+                ]
+            idx += nrps
 
         out_buf = m.submodules.out_buf = SkidBuffer(ExecReq, self.data_width,
                                                     self.params)
         m.d.comb += [
             out_buf.enq.bits.eq(rrd_req),
-            out_buf.enq.valid.eq(rrd_valid),
+            out_buf.enq.valid.eq(dec.rrd_valid),
             self.dis_ready.eq(out_buf.enq.ready),
             out_buf.deq.connect(self.exec_req),
         ]

@@ -195,12 +195,20 @@ class FPPipeline(HasFPUParams, AutoCSR, Elaboratable):
 
         for i, wp in enumerate(fregfile.write_ports):
             m.d.comb += [
-                wp.valid.eq(wb_req.valid & wb_req.bits.uop.rf_wen()
-                            & (wb_req.bits.uop.dst_rtype == RegisterType.FLT)
-                            & wb_req.bits.uop.tmask[i]),
+                wp.valid.eq(scoreboard.wakeup.valid & wb_req.bits.uop.tmask[i]),
                 wp.bits.addr.eq(Cat(wb_req.bits.uop.ldst, wb_req.bits.wid)),
                 wp.bits.data.eq(wb_req.bits.data[i]),
             ]
+
+        m.d.comb += [
+            scoreboard.early_wakeup.eq(exec_unit.early_wakeup),
+            # Forward the writeback bus into the FP register read so a
+            # dependent released by the early wakeup reads the value in
+            # the cycle before the regfile write lands.
+            fregread.bypass.valid.eq(
+                wb_req.valid & wb_req.bits.uop.rf_wen()),
+            fregread.bypass.bits.eq(wb_req.bits),
+        ]
 
         fpiu_is_stq = exec_unit.mem_iresp.bits.uop.opcode == UOpCode.STA
         m.d.comb += [

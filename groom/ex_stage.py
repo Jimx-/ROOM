@@ -5,6 +5,7 @@ from amaranth.hdl.ast import ValueCastable
 from groom.fu import ExecReq, ExecResp, ALUUnit, MultiplierUnit, AddrGenUnit, \
     GPUControlUnit, WGatherUnit, DivUnit, IntToFPUnit, FPUUnit, FDivUnit, \
     RasterUnit, AsyncCopyUnit
+from groom.issue import IssueQueueWakeup
 from groom.if_stage import BranchResolution, WarpControlReq
 from groom.csr import AutoCSR
 from groom.raster import RasterRequest
@@ -423,6 +424,8 @@ class FPUExecUnit(ExecUnit):
                          sim_debug=sim_debug)
         self.name = name
 
+        self.early_wakeup = Valid(IssueQueueWakeup, self.n_warps)
+
     def elaborate(self, platform):
         m = super().elaborate(platform)
 
@@ -437,6 +440,7 @@ class FPUExecUnit(ExecUnit):
         fpu = m.submodules.fpu = FPUUnit(self.data_width, self.params)
 
         m.d.comb += [
+            self.early_wakeup.eq(fpu.early_wakeup),
             self.req.connect(fpu.req),
             fpu.frm.eq(self.frm),
             fpu.req.valid.eq(self.req.valid & self.req.ready

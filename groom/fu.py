@@ -3,6 +3,7 @@ from amaranth import tracer
 from amaranth.hdl.ast import ValueCastable
 from amaranth.utils import log2_int
 
+from groom.issue import IssueQueueWakeup
 from groom.if_stage import BranchResolution, WarpControlReq
 from groom.raster import RasterRequest, Fragment
 from groom.csr import AutoCSR, ThreadLocalCSR, BankedCSR, CSRAccess
@@ -752,8 +753,27 @@ class FPUUnit(PipelinedFunctionalUnit, HasFPUParams):
 
         super().__init__(params['fma_latency'], width, params, needs_frm=True)
 
+        # Result-time wakeup: fires when the uop sits in the second-to-last
+        # pipeline stage, one cycle before its result reaches the FP
+        # writeback bus. Only FPU-typed results ride that bus at fixed
+        # latency (F2I diverts to the integer domain, FDIV holds), so the
+        # wake is exact.
+        self.early_wakeup = Valid(IssueQueueWakeup, self.n_warps)
+
     def elaborate(self, platform):
         m = super().elaborate(platform)
+
+        if self.num_stages >= 2:
+            stage = self.num_stages - 2
+            uop = self.uops[stage]
+            m.d.comb += [
+                self.early_wakeup.valid.eq(
+                    self.valids[stage] & uop.fu_type_has(FUType.FPU)
+                    & uop.rf_wen()
+                    & (uop.dst_rtype == RegisterType.FLT)),
+                self.early_wakeup.bits.wid.eq(self.wids[stage]),
+                self.early_wakeup.bits.ldst.eq(uop.ldst),
+            ]
 
         fma_en = Signal()
         cast_en = Signal()

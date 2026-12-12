@@ -41,6 +41,11 @@ class Scoreboard(HasCoreParams, Elaboratable):
 
         self.wakeup = Valid(IssueQueueWakeup, self.n_warps)
 
+        # Result-time wakeup for deterministic-latency producers: fires one
+        # cycle before the writeback bus beat, releasing the dependent one
+        # cycle earlier so it can read the value off the writeback bus.
+        self.early_wakeup = Valid(IssueQueueWakeup, self.n_warps)
+
     def elaborate(self, platform):
         m = Module()
 
@@ -52,18 +57,21 @@ class Scoreboard(HasCoreParams, Elaboratable):
             Signal(32, name=f'busy_regs_n{i}') for i in range(self.n_warps))
         m.d.comb += Cat(*busy_regs_n).eq(Cat(*busy_regs))
 
+        for port in (self.wakeup, self.early_wakeup):
+            with m.If(port.valid):
+                with m.Switch(port.bits.ldst):
+                    for i in range(32):
+                        with m.Case(i):
+                            m.d.comb += busy_regs_n[port.bits.wid][i].eq(0)
+
+        # A new writer may dispatch on the old writer's writeback cycle.
+        # Set last so the new destination stays busy until its own wakeup.
         with m.If(self.dis_valid & self.dis_ready & self.dis_uop.ldst_valid
                   & (self.dis_uop.dst_rtype == rtype)):
             with m.Switch(self.dis_uop.ldst):
                 for i in range(32):
                     with m.Case(i):
                         m.d.comb += busy_regs_n[self.dis_wid][i].eq(1)
-
-        with m.If(self.wakeup.valid):
-            with m.Switch(self.wakeup.bits.ldst):
-                for i in range(32):
-                    with m.Case(i):
-                        m.d.comb += busy_regs_n[self.wakeup.bits.wid][i].eq(0)
 
         m.d.sync += Cat(*busy_regs).eq(Cat(*busy_regs_n))
 
