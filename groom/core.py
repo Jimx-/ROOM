@@ -184,6 +184,7 @@ class Core(HasCoreParams, Elaboratable):
             dispatcher.dec_uop.eq(dec_stage.uop),
             dispatcher.dec_wid.eq(dec_stage.wid),
             dec_stage.ready.eq(dispatcher.dec_ready),
+            if_stage.warp_room.eq(dispatcher.warp_room),
         ]
 
         #

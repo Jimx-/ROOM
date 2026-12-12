@@ -33,6 +33,8 @@ class Dispatcher(HasCoreParams, Elaboratable):
         # Registered per-warp readiness hints gate arbitration requests.
         # Passthrough grants are checked by the existing sb_uop lookahead.
         self.head_ready = Signal(self.n_warps)
+        # Tell the scheduler which warps can accept another instruction.
+        self.warp_room = Signal(self.n_warps)
 
         self.lsu_occupied = Signal(self.n_warps)
 
@@ -72,6 +74,7 @@ class Dispatcher(HasCoreParams, Elaboratable):
                 m.d.comb += can_passthrough.eq(going_empty)
 
             m.d.comb += [
+                self.warp_room[i].eq(queue.enq.ready),
                 queue.enq.bits.eq(self.dec_uop),
                 queue.enq.valid.eq(writing & ~going_empty),
                 queue.deq.ready.eq(reading),

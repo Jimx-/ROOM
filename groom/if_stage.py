@@ -184,6 +184,7 @@ class WarpScheduler(HasCoreParams, AutoCSR, Elaboratable):
         self.warp_ctrl = Valid(WarpControlReq, params)
         self.warp_memory = Signal(self.n_warps)
         self.warp_wake = Signal(self.n_warps)
+        self.warp_room = Signal(self.n_warps)
         self.stack_ptrs = [
             Signal(range(self.ipdom_stack_depth + 1), name=f'stack_ptr{i}')
             for i in range(self.n_warps)
@@ -301,10 +302,13 @@ class WarpScheduler(HasCoreParams, AutoCSR, Elaboratable):
         for b in range(self.n_barriers):
             barrier_stall_mask |= barrier_masks[b]
 
-        m.d.comb += ready_warps.eq(active_warps
-                                   & ~(stalled_warps | barrier_stall_mask
-                                       | wspawn_hold)
-                                   & ~copy_warps)
+        # Picking a warp with a full dispatch queue would stall F2.
+        # No other instruction can fill its queue between pick and decode.
+        m.d.comb += ready_warps.eq(
+            (active_warps
+             & ~(stalled_warps | barrier_stall_mask | wspawn_hold)
+             & ~copy_warps)
+            & self.warp_room)
 
         schedule_wid = Signal(range(self.n_warps))
         schedule_valid = Signal()
@@ -533,6 +537,7 @@ class IFStage(HasCoreParams, AutoCSR, Elaboratable):
         self.warp_ctrl = Valid(WarpControlReq, params)
         self.warp_memory = Signal(self.n_warps)
         self.warp_wake = Signal(self.n_warps)
+        self.warp_room = Signal(self.n_warps)
         self.stack_ptrs = [
             Signal(range(self.ipdom_stack_depth + 1), name=f'stack_ptr{i}')
             for i in range(self.n_warps)
@@ -558,6 +563,7 @@ class IFStage(HasCoreParams, AutoCSR, Elaboratable):
             warp_sched.warp_ctrl.eq(self.warp_ctrl),
             warp_sched.warp_memory.eq(self.warp_memory),
             warp_sched.warp_wake.eq(self.warp_wake),
+            warp_sched.warp_room.eq(self.warp_room),
             self.busy.eq(warp_sched.busy),
         ]
         for stack_ptr, sched_stack_ptr in zip(self.stack_ptrs,
