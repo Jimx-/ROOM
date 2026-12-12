@@ -282,7 +282,7 @@ class WarpScheduler(HasCoreParams, AutoCSR, Elaboratable):
             m.d.sync += active_warps.eq(active_warps | wspawn_pend_mask)
         with m.Elif(self.warp_ctrl.valid & self.warp_ctrl.bits.tmc.valid):
             with m.Switch(self.warp_ctrl.bits.wid):
-                for w in range(self.n_threads):
+                for w in range(self.n_warps):
                     with m.Case(w):
                         m.d.sync += active_warps[w].eq(
                             self.warp_ctrl.bits.tmc.mask.any())

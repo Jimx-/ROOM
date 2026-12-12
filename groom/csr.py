@@ -271,7 +271,7 @@ class CSRFile(HasCoreParams, Elaboratable):
                                 rw = (1 << i) & csr.mask
                                 m.d.comb += csr.w[t][i].eq(
                                     w_data[t * self.width +
-                                           i] if rw else csr.r[w][i])
+                                           i] if rw else csr.r[t][i])
 
                 for addr, csr in self._csr_map.items():
                     with m.Case(addr):
