@@ -292,8 +292,13 @@ class Cluster(HasClusterParams, Elaboratable):
 
         if self.use_async_copy:
             copy_engine = self.copy_engine
-            m.submodules.async_copy = copy_engine
-            copy_completion = m.submodules.copy_completion = self.copy_completion
+            copy_completion = self.copy_completion
+            # The driver disables the cache when it closes the device.
+            # Keep token generations across kernel launches within a session.
+            m.submodules.async_copy = ResetInserter(~self.cache_enable)(
+                copy_engine)
+            m.submodules.copy_completion = ResetInserter(~self.cache_enable)(
+                copy_completion)
 
             copy_txn_bits = self.source_id_width - 1 - self.core_bits
             pad_bits = copy_txn_bits - 1 - copy_engine.slot_bits

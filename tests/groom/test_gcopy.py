@@ -1072,6 +1072,23 @@ def test_completion_reset_clears_tokens_waiters_and_retained():
 
     def driver():
         yield comp.cmd.ready.eq(1)
+        yield from _send_launch(comp.launch[0], comp, 0, wid=1, tid=1, gen=0)
+        yield from _send_done(comp.done, comp, 0, tid=1, error=0)
+        yield from _send_wait(comp.wait[0],
+                              comp,
+                              0,
+                              wid=1,
+                              tid=1,
+                              gen=0,
+                              query=0)
+        res = yield from _send_launch(comp.launch[0],
+                                     comp,
+                                     0,
+                                     wid=1,
+                                     tid=1,
+                                     gen=0)
+        assert res == (1, 1, 0, 0), 'consumed generation rejected before reset'
+
         yield from _send_launch(comp.launch[0], comp, 0, wid=1, tid=0, gen=0)
         res = yield from _send_wait(comp.wait[0],
                                     comp,
@@ -1108,6 +1125,13 @@ def test_completion_reset_clears_tokens_waiters_and_retained():
                                       tid=0,
                                       gen=0)
         assert res == (1, 1, 1, 0)
+        res = yield from _send_launch(comp.launch[0],
+                                     comp,
+                                     0,
+                                     wid=1,
+                                     tid=1,
+                                     gen=0)
+        assert res == (1, 1, 1, 0), 'generation zero accepted after reset'
 
     run_test(top, driver, sync=True)
 
