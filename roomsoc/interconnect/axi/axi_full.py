@@ -513,6 +513,70 @@ class AXIFragmenter(Elaboratable):
         return m
 
 
+class AXIRegisterSlice(Elaboratable):
+    """A register slice on the channels of an AXI connection.
+
+    ``initiator`` is the master side and ``bus`` the slave side. Every
+    channel in ``channels`` is a ``SkidBuffer(pipe=False)``: its payload
+    and valid are registered in the direction they travel (AW, W and AR
+    toward the slave, B and R toward the master) and its ready the other
+    way, so no combinational path of either side reaches the other and
+    each side sees a two-entry buffer. A handshake takes one cycle more
+    than on a wire. The channels left out stay unconnected, for a master
+    that never uses them.
+
+    Placed with the slave, the slice lets a master sit in another SLR:
+    the slave then drives only the slice's input registers and is driven
+    only by its output registers.
+    """
+
+    def __init__(self,
+                 *,
+                 addr_width,
+                 data_width,
+                 id_width,
+                 version='axi4',
+                 channels=('aw', 'w', 'b', 'ar', 'r'),
+                 name=None):
+        self.channels = tuple(channels)
+        self.initiator = AXIInterface(addr_width=addr_width,
+                                     data_width=data_width,
+                                     id_width=id_width,
+                                     version=version,
+                                     name=None if name is None else f'{name}_i')
+        self.bus = AXIInterface(addr_width=addr_width,
+                                data_width=data_width,
+                                id_width=id_width,
+                                version=version,
+                                name=name)
+
+    def elaborate(self, platform):
+        m = Module()
+
+        for channel in self.channels:
+            master = getattr(self.initiator, channel)
+            slave = getattr(self.bus, channel)
+            # A request channel's payload travels master to slave, a
+            # response's the other way; valid follows the payload and
+            # ready returns.
+            if channel in ('aw', 'w', 'ar'):
+                source, sink = master, slave
+            else:
+                source, sink = slave, master
+            buffer = SkidBuffer(Record, source.bits.layout, pipe=False)
+            m.submodules[channel] = buffer
+            m.d.comb += [
+                buffer.enq.valid.eq(source.valid),
+                buffer.enq.bits.eq(source.bits),
+                source.ready.eq(buffer.enq.ready),
+                sink.valid.eq(buffer.deq.valid),
+                sink.bits.eq(buffer.deq.bits),
+                buffer.deq.ready.eq(sink.ready),
+            ]
+
+        return m
+
+
 class AXI2AXILite(Elaboratable):
 
     def __init__(self, axi, axi_lite):
@@ -692,17 +756,17 @@ class _RequestCounter(Elaboratable):
         self.req = Signal()
         self.resp = Signal()
         self.ready = Signal()
-        self.stall = Signal()
+        self.full = Signal()
 
     def elaborate(self, platform):
         m = Module()
 
-        counter = Signal(range(self.max_requests))
-        full = counter == self.max_requests - 1
+        counter = Signal(range(self.max_requests + 1))
+        full = counter == self.max_requests
         empty = counter == 0
         m.d.comb += [
             self.ready.eq(empty),
-            self.stall.eq(self.req & full),
+            self.full.eq(full),
         ]
 
         with m.If(self.req & self.resp):
@@ -715,12 +779,101 @@ class _RequestCounter(Elaboratable):
         return m
 
 
-class AXIArbiter(Elaboratable):
+def _locked_channels(m, arbiter, *, write, limit):
+    """Keep a grant through address stalls and all outstanding responses."""
+    if limit < 1:
+        raise ValueError('Outstanding request limit must be positive')
+    bus = arbiter.bus
+    masters = arbiter._intrs
+    addr = bus.aw if write else bus.ar
+    resp = bus.b if write else bus.r
+    lock = _RequestCounter(limit)
+    if write:
+        m.submodules.wr_lock = lock
+    else:
+        m.submodules.rd_lock = lock
+    m.d.comb += [
+        lock.req.eq(addr.valid & addr.ready),
+        lock.resp.eq(resp.valid & resp.ready
+                     & (Const(1) if write else resp.bits.last)),
+    ]
 
-    def __init__(self, *, addr_width, data_width, id_width):
+    grant = Signal(range(max(2, len(masters))))
+    selected = Signal.like(grant)
+    stalled = Signal()
+    requests = [port.aw.valid if write else port.ar.valid for port in masters]
+    m.d.comb += selected.eq(grant)
+    with m.If(lock.ready & ~stalled):
+        with m.Switch(grant):
+            for i in range(len(masters)):
+                with m.Case(i):
+                    # Prefer the next requester, wrapping at the last port.
+                    for step in reversed(range(1, len(masters))):
+                        j = (i + step) % len(masters)
+                        with m.If(requests[j]):
+                            m.d.comb += selected.eq(j)
+
+    # The last response may retire while another address is stalled.
+    # Keep that owner even after the outstanding count reaches zero.
+    with m.If(addr.valid):
+        m.d.sync += grant.eq(selected)
+    m.d.sync += stalled.eq(addr.valid & ~addr.ready)
+
+    if write:
+        # W can start as soon as AW is presented, even if AWREADY waits
+        # for WVALID. Count accepted addresses still awaiting WLAST so
+        # full address queues drain without admitting another owner's W.
+        # One burst may finish before its stalled address is accepted.
+        pending_w = Signal(range(-1, limit + 1))
+        w_last = bus.w.valid & bus.w.ready & bus.w.bits.last
+        with m.If(lock.req & ~w_last):
+            m.d.sync += pending_w.eq(pending_w + 1)
+        with m.Elif(w_last & ~lock.req):
+            m.d.sync += pending_w.eq(pending_w - 1)
+        allow_w = (pending_w > 0) | ((pending_w == 0) & addr.valid)
+
+    owner = grant if arbiter.registered_response_steering else selected
+    for i, port in enumerate(masters):
+        with m.If(selected == i):
+            with m.If(~lock.full):
+                m.d.comb += (port.aw if write else port.ar).connect(addr)
+            if write:
+                with m.If(allow_w):
+                    m.d.comb += port.w.connect(bus.w)
+        with m.If(owner == i):
+            m.d.comb += (port.b if write else port.r).connect(resp)
+
+
+class AXIArbiter(Elaboratable):
+    """N-to-1 arbiter with per-burst locking.
+
+    With ``registered_response_steering`` the response channels (R and
+    B) follow the registered grant; only the request channels (AR, AW
+    and W) use the early grant. The early grant departs from the
+    registered one only while the direction's lock is empty, and a
+    slave presents no response while no request of that direction is
+    outstanding, so the two steer every response alike. What it removes
+    is a timing path: with the early grant on the response channel, each
+    master's request logic (its ``ar.valid``) sits in the timing cone of
+    every other master's response logic. A slave that answered in the
+    cycle of the request handshake would be misrouted; no interconnect
+    or memory controller does.
+    """
+
+    def __init__(self,
+                 *,
+                 addr_width,
+                 data_width,
+                 id_width,
+                 max_reads=256,
+                 max_writes=256,
+                 registered_response_steering=False):
+        self.max_reads = max_reads
+        self.max_writes = max_writes
         self.bus = AXIInterface(addr_width=addr_width,
                                 data_width=data_width,
                                 id_width=id_width)
+        self.registered_response_steering = registered_response_steering
         self._intrs = []
 
     def add(self, intr_bus):
@@ -744,92 +897,137 @@ class AXIArbiter(Elaboratable):
     def elaborate(self, platform):
         m = Module()
 
+        _locked_channels(m, self, write=False, limit=self.max_reads)
+        _locked_channels(m, self, write=True, limit=self.max_writes)
+        return m
+
+
+class AXIInOrderArbiter(Elaboratable):
+    """N-to-1 arbiter whose reads are granted one burst at a time.
+
+    Reads: every AR handshake goes to the requesting master after the
+    one granted last (round-robin), and the master's index is pushed on
+    a FIFO; R follows the FIFO's head until the burst's ``last`` beat
+    fires. No master holds the port past the burst it is issuing, where
+    ``AXIArbiter`` holds it until none of its reads is outstanding. A
+    master issuing a train of one-beat bursts keeps every other
+    master's burst waiting behind the whole train under that lock;
+    here the bursts interleave.
+
+    Routing R by grant order is right only for a slave that answers
+    reads in AR order. One ID asks an AXI slave for exactly that, so
+    every master of the port must drive the same ID and the slave must
+    keep it. A port whose masters carry different IDs, or whose slave
+    may reorder, needs ``AXIArbiter``: its lock is right for any slave.
+
+    The FIFO is registered, with no first-word fall-through: the head
+    that selects R is a memory read at a registered address, so no
+    master's request logic sits in the R channel's timing cone. A slave
+    that answered in the cycle of the request handshake would be
+    misrouted, as it would be by ``AXIArbiter``; no interconnect or
+    memory controller does. The FIFO also bounds the port: at most
+    ``grant_depth`` reads are outstanding, and while it is full no AR
+    is presented.
+
+    Writes are ``AXIArbiter``'s: a lock per burst, and B follows the
+    registered grant under ``registered_response_steering``.
+    """
+
+    def __init__(self,
+                 *,
+                 addr_width,
+                 data_width,
+                 id_width,
+                 grant_depth=64,
+                 max_writes=256,
+                 registered_response_steering=False):
+        self.bus = AXIInterface(addr_width=addr_width,
+                                data_width=data_width,
+                                id_width=id_width)
+        self.max_writes = max_writes
+        self.grant_depth = grant_depth
+        self.registered_response_steering = registered_response_steering
+        self._intrs = []
+
+    def add(self, intr_bus):
+        if not isinstance(intr_bus, AXIInterface):
+            raise TypeError(
+                "Initiator bus must be an instance of AXIInterface, not {!r}".
+                format(intr_bus))
+        if intr_bus.addr_width != self.bus.addr_width:
+            raise ValueError(
+                "Initiator bus has address width {}, which is not the same as "
+                "arbiter address width {}".format(intr_bus.addr_width,
+                                                  self.bus.addr_width))
+        if intr_bus.data_width != self.bus.data_width:
+            raise ValueError(
+                "Initiator bus has data width {}, which is not the same as "
+                "arbiter data width {}".format(intr_bus.data_width,
+                                               self.bus.data_width))
+
+        self._intrs.append(intr_bus)
+
+    def elaborate(self, platform):
+        m = Module()
+        n = max(len(self._intrs), 2)
+
+        # The master after the one granted last: the first requesting
+        # one above it, else the first requesting one at all. ``last``
+        # is a register, so the choice rests on the masters' ar.valid
+        # alone, and a master that is the only one requesting is
+        # granted again in the next cycle.
         rd_requests = Signal(len(self._intrs))
-        rd_grant = Signal(range(len(self._intrs)))
-        rd_early_grant = Signal.like(rd_grant)
-        m.d.comb += [
-            rd_requests.eq(Cat(intr_bus.ar.valid for intr_bus in self._intrs)),
-            rd_early_grant.eq(rd_grant),
+        last = Signal(range(n))
+        m.d.comb += rd_requests.eq(
+            Cat(intr_bus.ar.valid for intr_bus in self._intrs))
+        above = [rd_requests[i] & (last < i) for i in range(len(rd_requests))]
+        any_above = Cat(*above).any()
+        choose = [
+            above[i] | (rd_requests[i] & ~any_above)
+            for i in range(len(rd_requests))
         ]
-        rd_lock = m.submodules.rd_lock = _RequestCounter()
+        any_choose = Cat(*choose).any()
+        pick = Signal(range(n))
+        expr = last
+        for i in reversed(range(len(rd_requests))):
+            expr = Mux(choose[i], i, expr)
+        # A higher-priority arrival cannot replace a stalled AR payload.
+        held = Signal.like(pick)
+        stalled = Signal()
+        m.d.comb += pick.eq(Mux(stalled, held, expr))
+        with m.If(self.bus.ar.valid & ~self.bus.ar.ready):
+            m.d.sync += [held.eq(pick), stalled.eq(1)]
+        with m.Else():
+            m.d.sync += stalled.eq(0)
+
+        # One entry per burst, from its AR handshake to the last beat of
+        # its R. R is steered by the head alone; a beat can only belong
+        # to the burst at the head, the oldest one not yet returned.
+        grants = m.submodules.grants = Queue(
+            self.grant_depth, Record,
+            [('grant', len(pick), DIR_FANOUT)], flow=False)
+        fire = grants.enq.ready & any_choose & self.bus.ar.ready
         m.d.comb += [
-            rd_lock.req.eq(self.bus.ar.valid & self.bus.ar.ready),
-            rd_lock.resp.eq(self.bus.r.valid & self.bus.r.ready
-                            & self.bus.r.bits.last),
+            self.bus.ar.valid.eq(grants.enq.ready & any_choose),
+            grants.enq.valid.eq(fire),
+            grants.enq.bits.grant.eq(pick),
+            grants.deq.ready.eq(self.bus.r.valid & self.bus.r.ready
+                                & self.bus.r.bits.last),
         ]
-
-        with m.If(rd_lock.ready):
-            with m.Switch(rd_grant):
-                for i in range(len(rd_requests)):
-                    with m.Case(i):
-                        with m.If(rd_requests[i]):
-                            m.d.comb += rd_early_grant.eq(i)
-
-                        for pred in reversed(range(i)):
-                            with m.If(rd_requests[pred]):
-                                m.d.comb += rd_early_grant.eq(pred)
-
-                                with m.If(rd_lock.req):
-                                    m.d.sync += rd_grant.eq(pred)
-
-                        for succ in reversed(range(i + 1, len(rd_requests))):
-                            with m.If(rd_requests[succ]):
-                                m.d.comb += rd_early_grant.eq(succ)
-
-                                with m.If(rd_lock.req):
-                                    m.d.sync += rd_grant.eq(succ)
-
-        wr_requests = Signal(len(self._intrs))
-        wr_grant = Signal(range(len(self._intrs)))
-        wr_early_grant = Signal.like(wr_grant)
-        m.d.comb += [
-            wr_requests.eq(Cat(intr_bus.aw.valid for intr_bus in self._intrs)),
-            wr_early_grant.eq(wr_grant),
-        ]
-        wr_lock = m.submodules.wr_lock = _RequestCounter()
-        m.d.comb += [
-            wr_lock.req.eq(self.bus.aw.valid & self.bus.aw.ready),
-            wr_lock.resp.eq(self.bus.b.valid & self.bus.b.ready),
-        ]
-
-        with m.If(wr_lock.ready):
-            with m.Switch(wr_grant):
-                for i in range(len(wr_requests)):
-                    with m.Case(i):
-                        with m.If(wr_requests[i]):
-                            m.d.comb += wr_early_grant.eq(i)
-
-                        for pred in reversed(range(i)):
-                            with m.If(wr_requests[pred]):
-                                m.d.comb += wr_early_grant.eq(pred)
-
-                                with m.If(wr_lock.req):
-                                    m.d.sync += wr_grant.eq(pred)
-
-                        for succ in reversed(range(i + 1, len(wr_requests))):
-                            with m.If(wr_requests[succ]):
-                                m.d.comb += wr_early_grant.eq(succ)
-
-                                with m.If(wr_lock.req):
-                                    m.d.sync += wr_grant.eq(succ)
-
-        with m.Switch(rd_early_grant):
+        with m.Switch(pick):
             for i, intr_bus in enumerate(self._intrs):
                 with m.Case(i):
-                    m.d.comb += [
-                        intr_bus.ar.connect(self.bus.ar),
-                        intr_bus.r.connect(self.bus.r),
-                    ]
-
-        with m.Switch(wr_early_grant):
+                    m.d.comb += intr_bus.ar.bits.connect(self.bus.ar.bits)
+        for i, intr_bus in enumerate(self._intrs):
+            m.d.comb += intr_bus.ar.ready.eq(fire & (pick == i))
+        with m.If(fire):
+            m.d.sync += last.eq(pick)
+        with m.Switch(grants.deq.bits.grant):
             for i, intr_bus in enumerate(self._intrs):
                 with m.Case(i):
-                    m.d.comb += [
-                        intr_bus.aw.connect(self.bus.aw),
-                        intr_bus.w.connect(self.bus.w),
-                        intr_bus.b.connect(self.bus.b),
-                    ]
+                    m.d.comb += intr_bus.r.connect(self.bus.r)
 
+        _locked_channels(m, self, write=True, limit=self.max_writes)
         return m
 
 
