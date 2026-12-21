@@ -183,6 +183,26 @@ class VecOp(IntEnum):
     # command, its TMEM round trip, and its serialized issue
     # disappear from the GLU node.
     VEC_SILU_GLU = 18
+    # Per-row RMSNorm (the 2026-12-02 breakthrough plan's vector knob):
+    # a block of ``rows``-element rows is normed in whole-block ops
+    # instead of one 13-command chain a row. ``rows`` (the command's
+    # rows field) is the ROW LENGTH: a power of two >= 4 that divides
+    # ``n``, so the ``isum_4`` placement of a row's element equals the
+    # block's global one and a row's scalar is selected by a counter.
+    # RDC_SUMSQ_SEG: ``n / rows`` independent RDC_SUMSQ folds, one per
+    # consecutive row, landing as ``n / rows`` contiguous words of one
+    # zero-padded beat at ``o_base`` (the k = nrows SCALE/ADD/RSQRT
+    # chain then runs on that beat with the standing ops).
+    RDC_SUMSQ_SEG = 20
+    # VEC_NORM_ROWS: o[i] = R(R(a[i] * s[i // rows]) * b[i]) -- the
+    # VEC_SCALE -> VEC_MUL composition's every rounding point, with the
+    # per-row rsqrt scalars s read once from the ``r_base`` beat before
+    # any issue (the beat the output then overwrites) and the gain
+    # vector repeated per row in the ``b`` region. Bit-identical to the
+    # per-row chain by construction; the chain runs on the VEC_NORM_QUANT_ACT
+    # producer (fsum, the last extra multiplier), so the op needs the
+    # same hardware (``vec_quant_pipe`` and ``vec_mul_units >= 4``).
+    VEC_NORM_ROWS = 19
 
 
 VEC_ELEMENTWISE = (
@@ -202,12 +222,14 @@ VEC_ELEMENTWISE = (
     VecOp.VEC_MUL_QUANT_ACT,
     VecOp.VEC_NORM_QUANT_ACT,
     VecOp.VEC_SILU_GLU,
+    VecOp.VEC_NORM_ROWS,
 )
 
 VEC_REDUCTIONS = (
     VecOp.RDC_SUM,
     VecOp.RDC_MAX,
     VecOp.RDC_SUMSQ,
+    VecOp.RDC_SUMSQ_SEG,
 )
 
 # Unary transcendentals: read only the A region; the descriptor's
@@ -228,6 +250,7 @@ VEC_READS_B = (
     VecOp.VEC_MUL_QUANT_ACT,
     VecOp.VEC_NORM_QUANT_ACT,
     VecOp.VEC_SILU_GLU,
+    VecOp.VEC_NORM_ROWS,
     VecOp.VEC_ADD,
     VecOp.VEC_SUB,
     VecOp.VEC_MUL,

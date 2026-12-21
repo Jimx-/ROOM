@@ -17,6 +17,7 @@
   "vec_quant_pipe": true,
   "vec_read_prefetch": true,
   "vec_pack_stream": true,
+  "vec_lanes": 4,
   "sg_min_burst_beats": 16,
   "sg_pay_fifo": 256,
   "sg_meta_fifo": 32,

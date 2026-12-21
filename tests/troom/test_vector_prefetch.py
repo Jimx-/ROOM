@@ -79,24 +79,39 @@ UNARY_OPS = frozenset(int(op) for op in (
     VecOp.VEC_SILU_GLU))
 
 
+# Every arm pins the one-element-a-cycle datapath (``vec_lanes`` 1):
+# this record's contract is the two mechanisms' schedule against the
+# schedule before them, and its control points (the roofline's 1,285 /
+# 3,845 cycles, the 1.25 and 1.125 rates) are one-lane figures. Since
+# the wide elementwise fabric's adoption (2026-12-03, test_vector_wide)
+# ``vec_lanes`` defaults to 4, which would otherwise turn each arm into
+# a four-lane candidate and move those points (the 2026-12-03 suite run
+# with the lanes forced: 517 / 1,541 cycles and a 0.5 rate). Explicit,
+# so no arm can ever be the candidate twice.
+
+
 def candidate(params):
     """The elementwise-rate candidate: the read prefetch and the
     packer's streaming flush (the defaults since the adoption)."""
-    return dict(params, vec_read_prefetch=True, vec_pack_stream=True)
+    return dict(params, vec_read_prefetch=True, vec_pack_stream=True,
+                vec_lanes=1)
 
 
 def control(params):
     """The schedule before the 2026-12-02 adoption: both mechanisms
     off. Explicit, so no arm can ever be the candidate twice."""
-    return dict(params, vec_read_prefetch=False, vec_pack_stream=False)
+    return dict(params, vec_read_prefetch=False, vec_pack_stream=False,
+                vec_lanes=1)
 
 
 def prefetch_only(params):
-    return dict(params, vec_read_prefetch=True, vec_pack_stream=False)
+    return dict(params, vec_read_prefetch=True, vec_pack_stream=False,
+                vec_lanes=1)
 
 
 def flush_only(params):
-    return dict(params, vec_read_prefetch=False, vec_pack_stream=True)
+    return dict(params, vec_read_prefetch=False, vec_pack_stream=True,
+                vec_lanes=1)
 
 
 WIDTHS = [

@@ -501,6 +501,15 @@ class Core(HasTRoomParams, Elaboratable):
         cur_early_weights = Signal()
         cur_a_base = Signal(self.tmem_addr_width)
         cur_m_base = Signal(self.tmem_addr_width)
+        # The vector unit's verdict on the latched command: its
+        # validation (``VectorUnit.decode_descriptor``) evaluated on the
+        # queued command in FETCH and registered with the fields it
+        # checks. The unit's accept predicate resets its op state, a
+        # synchronous reset with thousands of loads; with the verdict
+        # presented through ``prevalidated`` that predicate is the
+        # unit's state and the sink handshake, not ``k``'s arithmetic.
+        cur_vec_bad = Signal()
+        cur_vec_status = Signal(Status)
 
         is_load = cur_opcode == Opcode.LOAD_2D
         is_store = cur_opcode == Opcode.STORE_2D
@@ -737,7 +746,24 @@ class Core(HasTRoomParams, Elaboratable):
                     m.d.comb += cmd_q.deq.ready.eq(count != n)
                     with m.If(cmd_q.deq.fire):
                         deq = cmd_q.deq.bits
+                        # The fields EXEC presents to the vector unit,
+                        # at the widths they are latched in.
+                        vec_decoded = vector.decode_descriptor(
+                            deq.vec_op,
+                            deq.k[:len(cur_k)],
+                            deq.rows[:len(cur_rows)],
+                            deq.a_base[:len(cur_a_base)],
+                            deq.m_base[:len(cur_m_base)],
+                            deq.r_base[:len(cur_r_base)])
                         m.d.sync += [
+                            cur_vec_bad.eq(vec_decoded.shape_bad
+                                           | vec_decoded.align_bad
+                                           | vec_decoded.range_bad),
+                            cur_vec_status.eq(
+                                Mux(vec_decoded.shape_bad, Status.BAD_SHAPE,
+                                    Mux(vec_decoded.align_bad,
+                                        Status.BAD_ALIGN,
+                                        Status.BAD_RANGE))),
                             cur_opcode.eq(deq.opcode),
                             cur_evt.eq(deq.evt),
                             cur_seq.eq(deq.seq),
@@ -917,6 +943,9 @@ class Core(HasTRoomParams, Elaboratable):
         m.d.comb += self.act_wr_conflict.eq(actload.act_wr.valid
                                             & vector.act_wr.valid)
         m.d.comb += [
+            vector.prevalidated.eq(1),
+            vector.pre_bad.eq(cur_vec_bad),
+            vector.pre_status.eq(cur_vec_status),
             dma.sink.valid.eq(fsm.ongoing('EXEC') & ~self.halt & is_dma),
             dma.sink.bits.store.eq(is_store),
             actload.sink.valid.eq(
@@ -934,6 +963,7 @@ class Core(HasTRoomParams, Elaboratable):
                       & (cur_vec_op != VecOp.VEC_NORM_QUANT_ACT)))),
             vector.sink.bits.op.eq(cur_vec_op),
             vector.sink.bits.n.eq(cur_k),
+            vector.sink.bits.rows.eq(cur_rows),
             vector.sink.bits.a_base.eq(cur_a_base),
             vector.sink.bits.b_base.eq(cur_m_base),
             vector.sink.bits.o_base.eq(cur_r_base),

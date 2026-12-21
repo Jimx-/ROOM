@@ -34,6 +34,7 @@ from troom.abi import (
     CAPS_VEC_MUL_QUANT_ACT,
     CAPS_VEC_NORM_QUANT_ACT,
     CAPS_VEC_SILU_GLU,
+    CAPS_VEC_ROWS,
     CAPS_WATCHDOG,
     CMD_DESC_BYTES,
     CONTROL_CLEAR,
@@ -234,6 +235,7 @@ def test_identity_caps_and_parameters(mul_units, quant_pipe):
                 | (1 << CAPS_VEC_SILU_GLU))
         if mul_units == 4 and quant_pipe:
             caps |= 1 << CAPS_VEC_NORM_QUANT_ACT
+            caps |= 1 << CAPS_VEC_ROWS   # the per-row norm block ops, same hardware
         assert (yield from cread(axil, REG_CAPS)) == caps
         assert (yield from cread(axil, REG_MEM_BASE)) == MEM_BASE
         assert (yield from cread(axil, REG_MEM_SIZE)) == MEM_SIZE

@@ -201,6 +201,14 @@ class TRoomModel:
         f16 = op is VecOp.VEC_F16
         pswap = op is VecOp.VEC_PSWAP
         smexp = op is VecOp.VEC_SMEXP
+        sumsq_seg = op is VecOp.RDC_SUMSQ_SEG
+        norm_rows = op is VecOp.VEC_NORM_ROWS
+        # The per-row block ops' rows word is the row length: a power
+        # of two >= 4 dividing n, at most beat_bytes / 4 rows.
+        rows = cmd.get('rows', 0)
+        rows_bad = (sumsq_seg or norm_rows) and (
+            (rows & (rows - 1)) != 0 or rows < 4
+            or n % rows != 0 or n > rows * (bb // 4))
 
         a_bytes = pad(4 * n)
         b_bytes = bb if op is VecOp.VEC_SCALE else a_bytes
@@ -229,7 +237,8 @@ class TRoomModel:
                                    cmd['b_base'], b_bytes)
                            or overlap(cmd['b_base'], b_bytes,
                                       cmd['a_base'], a_bytes))) \
-            or (pswap and n % 2)
+            or (pswap and n % 2) \
+            or rows_bad
         align_bad = (cmd['a_base'] % bb or cmd['o_base'] % bb
                      or (reads_b and cmd['b_base'] % bb)
                      or ((quant or smexp) and cmd['b_base'] % bb))
@@ -288,6 +297,34 @@ class TRoomModel:
                 out + bytes(o_bytes - len(out))
             self.tmem[cmd['b_base']:cmd['b_base'] + bb] = \
                 result.to_bytes(4, 'little') + bytes(bb - 4)
+            return Status.OK
+
+        if norm_rows:
+            # the rows' VEC_SCALE -> VEC_MUL composition in one pass:
+            # the per-row scalar s[i // rows] read from the r_base
+            # beat (the output's first beat, read before it is
+            # overwritten), the gain repeated per row in b.
+            out = [
+                vec_word(VecOp.VEC_MUL,
+                         vec_word(VecOp.VEC_SCALE, word(cmd['a_base'], i),
+                                  word(cmd['o_base'], i // rows)),
+                         word(cmd['b_base'], i))
+                for i in range(n)
+            ]
+            blob = b''.join(w.to_bytes(4, 'little') for w in out)
+            self.tmem[cmd['o_base']:cmd['o_base'] + o_bytes] = \
+                blob + bytes(o_bytes - len(blob))
+            return Status.OK
+
+        if sumsq_seg:
+            # one RDC_SUMSQ fold per consecutive row, the rows'
+            # results as the contiguous words of one zero-padded beat
+            a = [word(cmd['a_base'], i) for i in range(n)]
+            out = [rdc_result(VecOp.RDC_SUMSQ, a[r * rows:(r + 1) * rows])
+                   for r in range(n // rows)]
+            blob = b''.join(w.to_bytes(4, 'little') for w in out)
+            self.tmem[cmd['o_base']:cmd['o_base'] + o_bytes] = \
+                blob + bytes(o_bytes - len(blob))
             return Status.OK
 
         if opcode is Opcode.VECTOR:

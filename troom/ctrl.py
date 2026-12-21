@@ -81,6 +81,7 @@ from troom.abi import (
     CAPS_VEC_PSWAP,
     CAPS_VEC_SILU,
     CAPS_VEC_SILU_GLU,
+    CAPS_VEC_ROWS,
     CAPS_VEC_SMEXP,
     CAPS_WATCHDOG,
     CMD_DESC_BYTES,
@@ -525,6 +526,8 @@ class TroomController(HasTRoomParams, Peripheral, Elaboratable):
                | (1 << CAPS_VEC_MUL_QUANT_ACT)
                | Mux(self.vec_quant_pipe and self.vec_mul_units >= 4,
                      1 << CAPS_VEC_NORM_QUANT_ACT, 0)
+               | Mux(self.vec_quant_pipe and self.vec_mul_units >= 4,
+                     1 << CAPS_VEC_ROWS, 0)
                | (1 << CAPS_VEC_SILU_GLU)),
             self._mem_base.r_data.eq(self.mem_base),
             self._mem_size.r_data.eq(self.mem_size),

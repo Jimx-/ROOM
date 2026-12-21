@@ -584,6 +584,17 @@ CAPS_VEC_NORM_QUANT_ACT = 28
 # accept.
 CAPS_VEC_SILU_GLU = 29
 
+# Per-row RMSNorm block ops (2026-12-02, the breakthrough plan's
+# vector knob): RDC_SUMSQ_SEG (VecOp 20, one RDC_SUMSQ fold per
+# ``rows``-element row of the block, ``n / rows`` words of one beat)
+# and VEC_NORM_ROWS (VecOp 19, o_i = R(R(a_i * s_[i // rows]) * b_i),
+# the per-row scalars read from the r_base beat, the gain repeated
+# per row in the m_base region). For both the ``rows`` word is the
+# row length: a power of two >= 4 dividing ``k``, with at most
+# beat_bytes / 4 rows a command. Requires the VEC_NORM_QUANT_ACT
+# producer chain's hardware (bit 28's condition).
+CAPS_VEC_ROWS = 30
+
 REG_MM_STARVATION = 0x200
 MM_STARVATION_CLASSES = ('other', 'qk', 'pv')
 # Mask bits: activation empty, required lane empty, payload short, scale

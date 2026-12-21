@@ -272,6 +272,26 @@ class HasTRoomParams:
         # side at one element per cycle (the prefetch alone reaches
         # 17/16); gated to the same ops; clearing it is its own A/B arm.
         self.vec_pack_stream = params.get('vec_pack_stream', True)
+        # Wide elementwise fabric (2026-12-03, the breakthrough plan's
+        # item 2.2): the number of elements the binary elementwise ops
+        # (VEC_ADD/SUB/MUL/SCALE) issue per cycle, one per arithmetic
+        # issue group of their class, with every element's single
+        # rounded operation unchanged -- the results of an issue cycle
+        # fill one result-FIFO entry and the packer takes a whole entry
+        # a cycle, so the beat image is the control's byte for byte.
+        # The same lanes take VEC_SMEXP's maximum fold (an order-free
+        # key compare), and two lanes (fsum -> the last extra
+        # multiplier beside fmul -> fmul1) take VEC_NORM_ROWS' two
+        # rounded products and the direct quantizer's two-step products
+        # (VEC_QUANT_ACT with the lookahead). 4 is the adopted default
+        # (2026-12-03); 1 is the one-element-a-cycle datapath before
+        # it, elaborated exactly as before (the opt-out).
+        # A power of two dividing the beat's word count, so an entry
+        # never straddles a beat; clamped to that count.
+        self.vec_lanes = params.get('vec_lanes', 4)
+        if self.vec_lanes not in (1, 2, 4, 8, 16):
+            raise ValueError('vec_lanes must be 1, 2, 4, 8 or 16')
+        self.vec_lanes = min(self.vec_lanes, self.data_width // 32)
 
         if self.vec_result_q < 1:
             raise ValueError('vec_result_q must be at least 1')

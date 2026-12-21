@@ -42,6 +42,31 @@ name:
   final partial beat. The KV pool append (E1's native SET_ROWS)
   stores this image straight into the pool, byte-identical to the
   host's ``ggml_fp32_to_fp16`` conversion.
+ * ``RDC_SUMSQ_SEG`` / ``VEC_NORM_ROWS`` -- a block of per-row
+   RMSNorms (Qwen3's per-head q/k norms: 16 Q and 8 K rows of
+   ``head_dim`` a layer) as whole-block ops instead of one
+   ``LOAD/REDUCE/SCALE/ADD/RSQRT/SCALE/STORE`` chain a row. The
+   descriptor's ``rows`` is the row length: a power of two >= 4 that
+   divides ``n``, with at most ``beat_bytes / 4`` rows a command. The
+   reduction folds each consecutive row with ``RDC_SUMSQ``'s exact
+   ``isum_4`` placement (a row's element ``i`` lands in partial
+   ``i mod 4`` because the row length is a multiple of four) and
+   writes the ``n / rows`` results as the contiguous words of one
+   zero-padded beat; the standing k = nrows ``VEC_SCALE``/``VEC_ADD``/
+   ``VEC_RSQRT`` chain then runs on that beat. ``VEC_NORM_ROWS`` is the
+   rows' ``VEC_SCALE`` -> ``VEC_MUL`` composition in one pass:
+   ``o[i] = R(R(a[i] * s[i // rows]) * b[i])``, the per-row scalars
+   ``s`` read once from the ``r_base`` beat before any issue (the beat
+   the output then overwrites, so the backend points the rsqrt chain's
+   last beat at the output's first) and the gain repeated per row in
+   the ``b`` region. The chain is ``VEC_NORM_QUANT_ACT``'s producer
+   (``t = R(x*s)`` on the SMEXP sum unit, ``y = R(t*w)`` on the last
+   extra multiplier, a small t FIFO between them) feeding the result
+   packer instead of the quantizer, so it needs the same hardware
+   (``vec_quant_pipe`` and ``vec_mul_units >= 4``; other builds reject
+   the op at accept). Bit-identical to the per-row chain by
+   construction: every element's two rounded multiplies are the
+   standing ops'.
 
 Numerical contract (``R`` is FP32 round-to-nearest-even, matching
 ``tests/troom/model.py`` bit for bit):
@@ -202,10 +227,54 @@ the unit inert. A descriptor whose element count is
 zero, whose output overlaps a read input, whose bases are not beat
 aligned, or whose regions leave TMEM completes at accept with
 ``BAD_SHAPE``, ``BAD_ALIGN``, or ``BAD_RANGE`` without reading TMEM.
+
+The wide elementwise fabric (``vec_lanes``, the breakthrough plan's
+item 2.2) takes the ops that stream A at one element a cycle and issues
+``vec_lanes`` elements a cycle, every element's arithmetic unchanged:
+
+* the binary elementwise ops (``VEC_ADD``/``SUB``/``MUL``/``SCALE``):
+  one element per arithmetic issue group of the class a cycle
+  (``fadd``, ``fadd1``, the extra adders; likewise the multipliers --
+  the unary contexts never run under a binary op), each lane on window
+  word *j*; an issue cycle's results fill one result-FIFO entry (lane 0
+  in the low word) and the packer takes a whole entry a cycle, so the
+  beat image is the one-lane datapath's byte for byte and the windows
+  shift by the lane count. A command's last group may be short: its
+  lanes beyond the element count issue nothing and the packer takes
+  exactly the entry's ``min(lanes, n - elements taken)`` words (a
+  function of the command's ``n`` and the packer's own cursor, so no
+  count travels with an entry). With the TMEM read prefetch the
+  channel's one beat every two cycles feeds four lanes over two
+  operands exactly;
+* ``VEC_SMEXP``'s maximum fold at ``vec_lanes`` words a cycle: the
+  cycle's words and the accumulator through one order-free maximum on
+  the serial fold's total-order key (NaNs never win, +0 beats -0), so
+  the folded word is the serial fold's for every region. The exp pass
+  re-reads A through the unary contexts as before;
+* ``VEC_NORM_ROWS`` at two lanes on the producer chain (``fsum`` ->
+  ``emu``, ``fmul`` -> ``fmul1``; one t-FIFO entry the pair, one result
+  entry the y pair), each element's two rounded products unchanged, a
+  pair never straddling a row;
+* the direct quantizer ``VEC_QUANT_ACT`` under the lookahead at two
+  lanes (``fmul`` -> ``fmul1`` and ``fsum`` -> ``emu``, where the plain
+  op leaves the sum unit and the last extra multiplier idle): two
+  products a cycle through the unchanged two-step rounding, two bytes a
+  capture into the record in element order, the int16 sum adding both
+  (exact integers); the pre-active scan reads two words a cycle, and
+  the pre-scale chain runs a three-cycle loop (the step after a capture
+  issues in the capture cycle from the unit's output) so the chain
+  hides under the quantize. The staged op, the G4 product and
+  ``VEC_NORM_QUANT_ACT`` (whose chain occupies ``fsum`` and ``emu``)
+  keep one lane and the four-cycle loop.
+
+The reductions (``RDC_SUM``/``SUMSQ``) are four serial ``isum_4`` chains
+and stay at one element a cycle. At ``vec_lanes == 1`` none of this is
+elaborated: the unit is the one-lane datapath, module for module.
 """
 
 from amaranth import *
 from amaranth.hdl.rec import Direction, Record
+from typing import NamedTuple
 
 from room.consts import RoundingMode
 from room.fpu import FPUComp, FPFormat, FPUFMA, FPUOperator, FPURec
@@ -270,9 +339,35 @@ class VectorDesc(HasTRoomParams, Record):
             ('a_base', self.tmem_addr_width, Direction.FANOUT),
             ('b_base', self.tmem_addr_width, Direction.FANOUT),
             ('o_base', self.tmem_addr_width, Direction.FANOUT),
+            # RDC_SUMSQ_SEG / VEC_NORM_ROWS: the row length (the command's
+            # rows word); a power of two >= 4 dividing n. Unused by the
+            # other ops.
+            ('rows', self.rows_bits, Direction.FANOUT),
         ],
                         name=name,
                         src_loc_at=src_loc_at + 1)
+
+
+class VectorDecode(NamedTuple):
+    """A vector descriptor decoded on its fields (``decode_descriptor``).
+
+    The op classes and region sizes the datapath latches at accept,
+    then the validation: ``shape_bad``, ``align_bad``, ``range_bad``.
+    """
+
+    o_reduce: object
+    o_quant: object
+    o_q_mul: object
+    o_q_norm: object
+    o_q_act: object
+    o_sumsq_seg: object
+    o_norm_rows: object
+    o_f16: object
+    q_nsegs: object
+    eb: object
+    shape_bad: object
+    align_bad: object
+    range_bad: object
 
 
 class VectorUnit(HasTRoomParams, Elaboratable):
@@ -313,6 +408,18 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         self.status = Signal(Status)
         self.active = Signal()
 
+        # A prevalidated descriptor: the owner's registered verdict on
+        # the fields it presents (``decode_descriptor`` evaluated a
+        # cycle earlier). With ``prevalidated`` low the unit validates
+        # ``sink.bits`` itself, as a directly wired testbench needs;
+        # with it high ``pre_bad`` and ``pre_status`` are that verdict,
+        # and the accept predicate -- which resets the op state -- is
+        # a register's reach away instead of the descriptor's
+        # arithmetic.
+        self.prevalidated = Signal()
+        self.pre_bad = Signal()
+        self.pre_status = Signal(Status)
+
         # Observation counters.
         self.elements = Signal(48)
         self.write_beats = Signal(48)
@@ -325,6 +432,135 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         self.mul_issues = Signal(48)
         self.rec_issues = Signal(48)
         self.comp_issues = Signal(48)
+
+    def decode_descriptor(self, op, n, rows, a_base, b_base, o_base):
+        """Decode a vector descriptor from its six fields.
+
+        Returns the op classes and region sizes the datapath keeps after
+        accept (``VectorDecode``) with the validation ``shape_bad``,
+        ``align_bad`` and ``range_bad``. A pure function of the fields
+        and the unit's parameters: the unit evaluates it on
+        ``sink.bits``, and the core evaluates it on the queued command
+        the cycle before presenting the same fields
+        (``prevalidated``), so that the accept predicate -- the
+        synchronous reset of the op state -- comes from a register and
+        not from this arithmetic.
+        """
+        lg = self.lg_beat
+        bb = self.beat_bytes
+        bw = self.data_width // 32
+
+        o_elem = Cat(op == o for o in VEC_ELEMENTWISE).any()
+        o_reduce = Cat(op == o for o in VEC_REDUCTIONS).any()
+        o_scale = op == VecOp.VEC_SCALE
+        o_quant = op == VecOp.VEC_QUANT
+        o_q_mul = op == VecOp.VEC_MUL_QUANT_ACT
+        o_q_norm = op == VecOp.VEC_NORM_QUANT_ACT
+        o_q_act = (op == VecOp.VEC_QUANT_ACT) | o_q_mul | o_q_norm
+        o_sumsq_seg = op == VecOp.RDC_SUMSQ_SEG
+        o_norm_rows = op == VecOp.VEC_NORM_ROWS
+        # The per-row block ops share the descriptor's rows word (the
+        # row length): a power of two >= 4 that divides n, so a row's
+        # isum_4 placement is the block's global one and the boundary
+        # is a counter compare; and at most one beat of rows a command.
+        # n & (rows - 1) is the divisibility test for a power of two.
+        o_rows = o_sumsq_seg | o_norm_rows
+        rows_pow2 = (rows & (rows - 1)) == 0
+        rows_shape_bad = o_rows & (
+            ~rows_pow2 | (rows < 4)
+            | ((n & (rows - 1)) != 0)
+            | (n > rows * bw))
+        o_f16 = op == VecOp.VEC_F16
+        o_pswap = op == VecOp.VEC_PSWAP
+        o_smexp = op == VecOp.VEC_SMEXP
+        o_silu_glu = op == VecOp.VEC_SILU_GLU
+        o_reads_b = Cat(op == o for o in VEC_READS_B).any()
+        op_bad = ~(o_elem | o_reduce)
+
+        eb = n << 2
+        a_pad = ((eb + (bb - 1)) >> lg) << lg
+        # VEC_QUANT writes two regions: nsegs*32 bytes of packed
+        # quants at o_base, nsegs*8 bytes of meta at b_base.
+        q_nsegs = (n + 31) >> 5
+        q_o_pad = ((q_nsegs * 32 + (bb - 1)) >> lg) << lg
+        q_m_pad = ((q_nsegs * 8 + (bb - 1)) >> lg) << lg
+        # VEC_F16 packs two halfwords per word: its output region is
+        # the n*2-byte image (beat padded).
+        f_o_pad = ((n << 1) + (bb - 1) >> lg) << lg
+        # VEC_SMEXP writes the n-word numerator image at o_base and
+        # one denominator beat at b_base.
+        b_pad = Mux(o_scale, bb, Mux(o_quant, q_m_pad, Mux(o_smexp, bb,
+                                                            a_pad)))
+        o_pad = Mux(o_reduce, bb,
+                    Mux(o_quant, q_o_pad, Mux(o_f16, f_o_pad, a_pad)))
+        # Amaranth addition extends by one bit, so no end address can
+        # wrap before its range comparison.
+        a_end = a_base + a_pad
+        b_end = b_base + b_pad
+        o_end = o_base + o_pad
+
+        overlap_a = (o_base < a_end) & (a_base < o_end)
+        # VEC_QUANT_ACT writes no TMEM region: o_base/b_base are
+        # don't-care, so every o/b overlap, alignment, and range term
+        # is suppressed for it. Its own coverage check is
+        # SQUANTIZE's: nonzero multiples of 32 up to act_max_k (the
+        # bound keeps the record's segment index inside lg_act_segs;
+        # k == 0 falls to the generic n == 0 rejection).
+        q_act_shape_bad = o_q_act & (n[:5].any() | (n > self.act_max_k))
+        overlap_a = ~o_q_act & overlap_a
+        # Only operations that read the B region check it: the binary
+        # elementwise ops and VEC_SCALE's scalar beat. Reductions and
+        # the unary transcendentals never touch B, so a B alias with
+        # the output must not reject them. VEC_QUANT writes its meta
+        # there, so its B region is checked as a second output.
+        overlap_b = ~o_q_act & o_reads_b & (o_base < b_end) \
+            & (b_base < o_end)
+        quant_overlap = o_quant \
+            & ((o_base < b_end) & (b_base < o_end)
+               | (b_base < a_end) & (a_base < b_end))
+        # VEC_SMEXP's denominator beat is a second output read by
+        # later commands, so all three of its regions stay disjoint
+        # exactly like VEC_QUANT's.
+        smexp_overlap = o_smexp \
+            & ((o_base < b_end) & (b_base < o_end)
+               | (b_base < a_end) & (a_base < b_end))
+        shape_bad = op_bad | (n == 0) | overlap_a | overlap_b \
+            | quant_overlap | smexp_overlap | (o_pswap & n[0]) \
+            | q_act_shape_bad | rows_shape_bad \
+            | ((o_q_norm | o_norm_rows) & ~Const(self.vec_quant_pipe
+                                                 and self.vec_mul_units >= 4))
+        # VEC_NORM_QUANT_ACT reads its rsqrt scalar from the r_base
+        # beat (B carries the gain vector), so both B and the scalar
+        # beat are checked inputs; the o/b suppression above is the
+        # don't-care rule for the older direct ops alone.
+        align_bad = a_base[:lg].any() \
+            | ((o_q_mul | o_q_norm) & b_base[:lg].any()) \
+            | (o_q_norm & o_base[:lg].any()) \
+            | (~o_q_act & (o_base[:lg].any()
+                           | (o_reads_b & b_base[:lg].any())
+                           | ((o_quant | o_smexp)
+                              & b_base[:lg].any())))
+        range_bad = (a_end > self.tmem_bytes) \
+            | ((o_q_mul | o_q_norm) & (b_end > self.tmem_bytes)) \
+            | (o_q_norm & ((o_base + bb) > self.tmem_bytes)) \
+            | (~o_q_act & ((o_end > self.tmem_bytes)
+                           | (o_reads_b & (b_end > self.tmem_bytes))
+                           | (o_quant & (b_end > self.tmem_bytes))
+                           | (o_smexp & (b_end > self.tmem_bytes))))
+        return VectorDecode(
+            o_reduce=o_reduce,
+            o_quant=o_quant,
+            o_q_mul=o_q_mul,
+            o_q_norm=o_q_norm,
+            o_q_act=o_q_act,
+            o_sumsq_seg=o_sumsq_seg,
+            o_norm_rows=o_norm_rows,
+            o_f16=o_f16,
+            q_nsegs=q_nsegs,
+            eb=eb,
+            shape_bad=shape_bad,
+            align_bad=align_bad,
+            range_bad=range_bad)
 
     def elaborate(self, platform):
         m = Module()
@@ -374,11 +610,33 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                 unit = FPAdd32() if kind == 'add' else FPMul32()
                 setattr(m.submodules, f'f{kind}{g}', unit)
                 units.append(unit)
+        # The wide elementwise fabric (``vec_lanes``): the lanes and
+        # each class's share of them, one per arithmetic issue group.
+        wl = self.vec_lanes
+        add_lanes = min(wl, self.vec_add_units)
+        mul_lanes = min(wl, self.vec_mul_units)
+        # The quantizer's pipelined two-step products and the RMS-fold
+        # producer chain's hardware (defined here, ahead of the
+        # datapaths that read them: the packer's entry width and the
+        # result routing below).
+        q_pipeline = self.vec_quant_pipe and fmul1 is not None
+        emu = extra_mul[1] if len(extra_mul) >= 2 else None
+        q_norm_chain = q_pipeline and emu is not None
+        # VEC_NORM_ROWS rides the producer chain at two lanes when the
+        # fabric is wide (fsum -> emu, fmul -> fmul1), else at one.
+        chain_lanes = 2 if (wl > 1 and q_norm_chain) else 1
 
         EXP2_C = Array(Const(c, 32) for c in EXP2_C_BITS)
 
-        res_q = m.submodules.res_q = Queue(self.vec_result_q, Record,
-                                           [('val', 32, Direction.FANOUT)])
+        # With more than one lane the binary elementwise ops issue
+        # ``vec_lanes`` elements a cycle, one per arithmetic issue group
+        # of their class, and one result-FIFO entry carries that issue
+        # cycle's results (lane 0 in the low word); the packer takes a
+        # whole entry a cycle. Every other producer fills lane 0 alone.
+        # At one lane nothing of this exists and the entry is one word.
+        res_q = m.submodules.res_q = Queue(
+            self.vec_result_q, Record,
+            [('val', 32 * wl, Direction.FANOUT)])
         sq_q = m.submodules.sq_q = Queue(self.vec_sq_q, Record,
                                          [('val', 32, Direction.FANOUT)])
 
@@ -389,92 +647,27 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         # the op set grows.
         #
         offer = self.sink.bits
-        o_elem = Cat(offer.op == op for op in VEC_ELEMENTWISE).any()
-        o_reduce = Cat(offer.op == op for op in VEC_REDUCTIONS).any()
-        o_scale = offer.op == VecOp.VEC_SCALE
-        o_quant = offer.op == VecOp.VEC_QUANT
-        o_q_mul = offer.op == VecOp.VEC_MUL_QUANT_ACT
-        o_q_norm = offer.op == VecOp.VEC_NORM_QUANT_ACT
-        o_q_act = (offer.op == VecOp.VEC_QUANT_ACT) | o_q_mul | o_q_norm
-        o_f16 = offer.op == VecOp.VEC_F16
-        o_pswap = offer.op == VecOp.VEC_PSWAP
-        o_smexp = offer.op == VecOp.VEC_SMEXP
-        o_silu_glu = offer.op == VecOp.VEC_SILU_GLU
-        o_reads_b = Cat(offer.op == op for op in VEC_READS_B).any()
-        op_bad = ~(o_elem | o_reduce)
-
-        eb = offer.n << 2
-        a_pad = ((eb + (bb - 1)) >> lg) << lg
-        # VEC_QUANT writes two regions: nsegs*32 bytes of packed
-        # quants at o_base, nsegs*8 bytes of meta at b_base.
-        q_nsegs = (offer.n + 31) >> 5
-        q_o_pad = ((q_nsegs * 32 + (bb - 1)) >> lg) << lg
-        q_m_pad = ((q_nsegs * 8 + (bb - 1)) >> lg) << lg
-        # VEC_F16 packs two halfwords per word: its output region is
-        # the n*2-byte image (beat padded).
-        f_o_pad = ((offer.n << 1) + (bb - 1) >> lg) << lg
-        # VEC_SMEXP writes the n-word numerator image at o_base and
-        # one denominator beat at b_base.
-        b_pad = Mux(o_scale, bb, Mux(o_quant, q_m_pad, Mux(o_smexp, bb,
-                                                           a_pad)))
-        o_pad = Mux(o_reduce, bb,
-                    Mux(o_quant, q_o_pad, Mux(o_f16, f_o_pad, a_pad)))
-        # Amaranth addition extends by one bit, so no end address can
-        # wrap before its range comparison.
-        a_end = offer.a_base + a_pad
-        b_end = offer.b_base + b_pad
-        o_end = offer.o_base + o_pad
-
-        overlap_a = (offer.o_base < a_end) & (offer.a_base < o_end)
-        # VEC_QUANT_ACT writes no TMEM region: o_base/b_base are
-        # don't-care, so every o/b overlap, alignment, and range term
-        # is suppressed for it. Its own coverage check is
-        # SQUANTIZE's: nonzero multiples of 32 up to act_max_k (the
-        # bound keeps the record's segment index inside lg_act_segs;
-        # k == 0 falls to the generic n == 0 rejection).
-        q_act_shape_bad = o_q_act & (offer.n[:5].any()
-                                     | (offer.n > self.act_max_k))
-        overlap_a = ~o_q_act & overlap_a
-        # Only operations that read the B region check it: the binary
-        # elementwise ops and VEC_SCALE's scalar beat. Reductions and
-        # the unary transcendentals never touch B, so a B alias with
-        # the output must not reject them. VEC_QUANT writes its meta
-        # there, so its B region is checked as a second output.
-        overlap_b = ~o_q_act & o_reads_b & (offer.o_base < b_end) \
-            & (offer.b_base < o_end)
-        quant_overlap = o_quant \
-            & ((offer.o_base < b_end) & (offer.b_base < o_end)
-               | (offer.b_base < a_end) & (offer.a_base < b_end))
-        # VEC_SMEXP's denominator beat is a second output read by
-        # later commands, so all three of its regions stay disjoint
-        # exactly like VEC_QUANT's.
-        smexp_overlap = o_smexp \
-            & ((offer.o_base < b_end) & (offer.b_base < o_end)
-               | (offer.b_base < a_end) & (offer.a_base < b_end))
-        shape_bad = op_bad | (offer.n == 0) | overlap_a | overlap_b \
-            | quant_overlap | smexp_overlap | (o_pswap & offer.n[0]) \
-            | q_act_shape_bad \
-            | (o_q_norm & ~Const(self.vec_quant_pipe
-                                and self.vec_mul_units >= 4))
-        # VEC_NORM_QUANT_ACT reads its rsqrt scalar from the r_base
-        # beat (B carries the gain vector), so both B and the scalar
-        # beat are checked inputs; the o/b suppression above is the
-        # don't-care rule for the older direct ops alone.
-        align_bad = offer.a_base[:lg].any() \
-            | ((o_q_mul | o_q_norm) & offer.b_base[:lg].any()) \
-            | (o_q_norm & offer.o_base[:lg].any()) \
-            | (~o_q_act & (offer.o_base[:lg].any()
-                           | (o_reads_b & offer.b_base[:lg].any())
-                           | ((o_quant | o_smexp)
-                              & offer.b_base[:lg].any())))
-        range_bad = (a_end > self.tmem_bytes) \
-            | ((o_q_mul | o_q_norm) & (b_end > self.tmem_bytes)) \
-            | (o_q_norm & ((offer.o_base + bb) > self.tmem_bytes)) \
-            | (~o_q_act & ((o_end > self.tmem_bytes)
-                           | (o_reads_b & (b_end > self.tmem_bytes))
-                           | (o_quant & (b_end > self.tmem_bytes))
-                           | (o_smexp & (b_end > self.tmem_bytes))))
-        bad = shape_bad | align_bad | range_bad
+        decoded = self.decode_descriptor(offer.op, offer.n, offer.rows,
+                                         offer.a_base, offer.b_base,
+                                         offer.o_base)
+        o_reduce = decoded.o_reduce
+        o_quant = decoded.o_quant
+        o_q_mul = decoded.o_q_mul
+        o_q_norm = decoded.o_q_norm
+        o_q_act = decoded.o_q_act
+        o_sumsq_seg = decoded.o_sumsq_seg
+        o_norm_rows = decoded.o_norm_rows
+        o_f16 = decoded.o_f16
+        q_nsegs = decoded.q_nsegs
+        eb = decoded.eb
+        # The validation of the offered descriptor, or the core's
+        # registered verdict on it (prevalidated): the same function of
+        # the same fields.
+        bad = Mux(self.prevalidated, self.pre_bad,
+                  decoded.shape_bad | decoded.align_bad | decoded.range_bad)
+        bad_status = Mux(decoded.shape_bad, Status.BAD_SHAPE,
+                         Mux(decoded.align_bad, Status.BAD_ALIGN,
+                             Status.BAD_RANGE))
 
         q_qbeats = (q_nsegs * 32 + (bb - 1)) >> lg
         q_mbeats = (q_nsegs * 8 + (bb - 1)) >> lg
@@ -494,6 +687,9 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         # Latched run state.
         #
         n_l = Signal(self.lg_act_k + 1)
+        # RDC_SUMSQ_SEG / VEC_NORM_ROWS: the row length (the rows word),
+        # validated at accept (a power of two >= 4 dividing n).
+        seg_l = Signal(self.lg_act_k + 1)
         a_base = Signal(aw)
         b_base = Signal(aw)
         o_base = Signal(aw)
@@ -537,6 +733,11 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                           attrs={'max_fanout': 64})
         op_q_mul = Signal()
         op_q_norm = Signal()
+        # RDC_SUMSQ_SEG rides the RDC_SUMSQ datapath (op_sumsq latches
+        # for both) and adds the per-row fold; VEC_NORM_ROWS rides the
+        # VEC_NORM_QUANT_ACT producer chain into the result packer.
+        op_sumsq_seg = Signal()
+        op_norm_rows = Signal()
         op_f16 = Signal(reset=int(VecOp.VEC_F16) == 0,
                         attrs={'max_fanout': 64})
         op_pswap = Signal(reset=int(VecOp.VEC_PSWAP) == 0,
@@ -553,7 +754,7 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         m.d.comb += is_mul_op.eq(op_mul | op_scale)
         binary_b = Signal()
         m.d.comb += binary_b.eq(op_add | op_sub | op_mul | op_q_mul
-                                | op_q_norm)
+                                | op_q_norm | op_norm_rows)
         is_unary = Signal()
         m.d.comb += is_unary.eq(op_exp2 | op_recip | op_rsqrt | op_silu
                                 | op_silu_glu | op_smexp)
@@ -604,8 +805,13 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         bscal_ok = Signal()
         # VEC_NORM_QUANT_ACT's rsqrt scalar, read once from the r_base
         # beat before any producer issue (B carries the gain vector).
+        # VEC_NORM_ROWS reads that beat the same way: its per-row
+        # scalars are the beat's words, and the output overwrites the
+        # beat later (its first beat lands sixteen results after the
+        # capture at the soonest).
         oscalar = Signal(32)
         oscal_ok = Signal()
+        rscalars = Signal(self.data_width)
         a_turn = Signal()
         rd_pend = Signal()
         rd_b = Signal()
@@ -664,7 +870,7 @@ class VectorUnit(HasTRoomParams, Elaboratable):
             a_need = (ahave == 0) & (abeat < ibeats)
             b_need = reads_b & (bhave == 0) \
                 & (bbeat < Mux(op_scale, 1, ibeats))
-        o_need = op_q_norm & ~oscal_ok
+        o_need = (op_q_norm | op_norm_rows) & ~oscal_ok
         rd_to_o = o_need
         rd_to_b = ~rd_to_o & b_need & (~a_need | a_turn)
 
@@ -685,16 +891,40 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                 rd_b.eq(rd_to_b),
                 a_turn.eq(~rd_to_b)
             ]
+        if wl > 1:
+            # This cycle's window consumers and their word counts,
+            # resolved in the consumption section below and read here by
+            # the response routing: on the wide fabric a window's beat
+            # lasts a few cycles, and the next beat's response can land
+            # in the very cycle the consume empties the window. That
+            # response fills the window itself -- into the holding
+            # register it would leave the window empty for a cycle
+            # (one stall every second beat at four lanes over two
+            # operands, the read channel's exact rate). At one lane the
+            # case cannot arise and the rule is the standing one.
+            a_consume_any = Signal()
+            a_consume_n = Signal(range(wl + 1))
+            b_consume_any = Signal()
+            b_consume_n = Signal(range(wl + 1))
+
+            def fills_win(have, consume_any, consume_n):
+                return (have == 0) | (consume_any & (have == 4 * consume_n))
         with m.If(rd_pend & self.tmem_rresp.fire):
             m.d.sync += rd_pend.eq(0)
             with m.If(rd_o):
                 m.d.sync += [
                     oscalar.eq(self.tmem_rresp.bits.data[:32]),
+                    rscalars.eq(self.tmem_rresp.bits.data),
                     oscal_ok.eq(1)
                 ]
             with m.Elif(rd_b):
                 if pf:
-                    with m.If(bhave == 0):
+                    if wl > 1:
+                        b_fill_win = fills_win(bhave, b_consume_any,
+                                               b_consume_n)
+                    else:
+                        b_fill_win = bhave == 0
+                    with m.If(b_fill_win):
                         m.d.sync += [
                             bwin.eq(self.tmem_rresp.bits.data),
                             bhave.eq(bb),
@@ -722,7 +952,12 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                     ]
             with m.Else():
                 if pf:
-                    with m.If(ahave == 0):
+                    if wl > 1:
+                        a_fill_win = fills_win(ahave, a_consume_any,
+                                               a_consume_n)
+                    else:
+                        a_fill_win = ahave == 0
+                    with m.If(a_fill_win):
                         m.d.sync += [
                             awin.eq(self.tmem_rresp.bits.data),
                             ahave.eq(bb),
@@ -781,8 +1016,48 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         # keeps the count bounded by the depth.
         room = res_q.count + res_inflight < self.vec_result_q
         elem_go = running & elem_ok & (issued < n_l) & room
+        if wl > 1:
+            # The wide issue: this cycle's element count is the op
+            # class's lane count, less the command's tail, and both
+            # operand windows must hold it (VEC_SCALE reads one scalar
+            # beat in B instead). The last group of a command may be
+            # short; its lanes below the count issue nothing and the
+            # packer takes exactly that many words of the entry.
+            lanes_op = Mux(is_add_op, add_lanes, mul_lanes)
+            wide_left = (n_l - issued)[:len(n_l)].as_unsigned()
+            wide_n = Signal(range(wl + 1))
+            m.d.comb += wide_n.eq(
+                Mux(wide_left < lanes_op, wide_left, lanes_op))
+            wide_ok = (ahave >= 4 * wide_n) \
+                & Mux(op_scale, bscal_ok, bhave >= 4 * wide_n)
+            elem_go = running & wide_ok & (issued < n_l) & room
         elem_add_go = elem_go & is_add_op
         elem_mul_go = elem_go & is_mul_op
+
+        # The wide lanes' units and operands. Lane 0 of each class is
+        # the shared unit (fadd/fmul, ``a_word``/``b_operand``) exactly
+        # as before; lane j >= 1 is the j-th issue group of the class
+        # (fadd1/fmul1, then the extra groups) on window words j, and
+        # issues in the cycles lane 0 does whose element count covers
+        # it. The unary contexts never run during a binary op, so the
+        # groups are free; ``wide_lane`` names a lane or returns None
+        # (at one lane, or beyond the class's groups).
+        add_w = [fadd, fadd1] + extra_add
+        mul_w = [fmul, fmul1] + extra_mul
+
+        def wide_lane(kind, j):
+            if wl == 1 or j == 0 or j >= (add_lanes if kind == 'add'
+                                          else mul_lanes):
+                return None
+            go = (elem_add_go if kind == 'add' else elem_mul_go) \
+                & (wide_n > j)
+            return (go, awin[32 * j:32 * (j + 1)],
+                    Mux(op_scale, bscalar, bwin[32 * j:32 * (j + 1)]))
+
+        # The second group's lanes (fadd1/fmul1 are driven in the FPU
+        # input chains below; the extra groups in their issue loop).
+        wa1 = wide_lane('add', 1)
+        wm1 = wide_lane('mul', 1)
 
         # Result words per beat for the running command: one FP32 word
         # for the elementwise packer, two FP16 halfwords for VEC_F16's
@@ -803,6 +1078,35 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         # the unary-context ops on the standing schedule (``stream_op``,
         # the read side's predicate).
         ps = self.vec_pack_stream
+        if wl > 1:
+            # Words in the FIFO's head entry: a wide op's entries carry
+            # min(the op's lanes, the command's elements not yet taken)
+            # -- a function of the latched op, the command's n and the
+            # packer's own element cursor, so no count travels with an
+            # entry (the wide ops issue in order, one entry an issue
+            # cycle, and the packer drains a command before the next
+            # one is accepted) -- and every other producer's one word.
+            deq_wide = is_add_op | is_mul_op | op_norm_rows
+            deq_lanes = Mux(is_add_op, add_lanes,
+                            Mux(is_mul_op, mul_lanes, chain_lanes))
+            deq_left = (n_l - deq_count)[:len(n_l)].as_unsigned()
+            take_n = Signal(range(wl + 1))
+            m.d.comb += take_n.eq(
+                Mux(deq_wide, Mux(deq_left < deq_lanes, deq_left, deq_lanes),
+                    1))
+        else:
+            take_n = Const(1)
+        if wl > 1:
+            # The entry's words beyond ``take_n`` are not this command's
+            # (a short last group issues fewer lanes, and an unissued
+            # unit's output is whatever its operand pins carry), so the
+            # packer sees only the entry's words: the final partial beat
+            # stays zero-padded as the one-lane packer's.
+            deq_val = Cat(*[Mux(take_n > j,
+                                res_q.deq.bits.val[32 * j:32 * (j + 1)], 0)
+                            for j in range(wl)])
+        else:
+            deq_val = res_q.deq.bits.val
         if ps:
             flush_take = Signal()
             m.d.comb += flush_take.eq(flushing & self.tmem_w.ready
@@ -813,13 +1117,13 @@ class VectorUnit(HasTRoomParams, Elaboratable):
             with m.If(take):
                 m.d.sync += [
                     beat_buf.eq(
-                        Mux(flush_take, res_q.deq.bits.val,
+                        Mux(flush_take, deq_val,
                             beat_buf
                             |
-                            (res_q.deq.bits.val << Mux(op_f16, 16 * wcnt,
-                                                       32 * wcnt)))),
-                    wcnt.eq(Mux(flush_take, 1, wcnt + 1)),
-                    deq_count.eq(deq_count + 1),
+                            (deq_val << Mux(op_f16, 16 * wcnt,
+                                            32 * wcnt)))),
+                    wcnt.eq(Mux(flush_take, take_n, wcnt + take_n)),
+                    deq_count.eq(deq_count + take_n),
                 ]
         else:
             take = in_elem & res_q.deq.valid & ~(flushing | quant_boundary)
@@ -828,10 +1132,10 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                     beat_buf.eq(
                         beat_buf
                         |
-                        (res_q.deq.bits.val << Mux(op_f16, 16 * wcnt,
-                                                   32 * wcnt))),
-                    wcnt.eq(wcnt + 1),
-                    deq_count.eq(deq_count + 1),
+                        (deq_val << Mux(op_f16, 16 * wcnt,
+                                        32 * wcnt))),
+                    wcnt.eq(wcnt + take_n),
+                    deq_count.eq(deq_count + take_n),
                 ]
 
         #
@@ -1644,14 +1948,44 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         # dependent fold adds then produce R(R(p0+p2)+R(p1+p3)) --
         # RDC_SUM's exact fold -- and the result beat lands at b_base.
         #
-        sm_max_go = in_elem & op_smexp & sm_st_max & elem_a_ok \
-            & (consumed < n_l)
         sm_nan = (a_word[23:31] == 255) & a_word[:23].any()
         sm_key_a = Mux(a_word[31], ~a_word, Cat(a_word[:31], Const(1, 1)))
         sm_key_m = Mux(sm_m[31], ~sm_m, Cat(sm_m[:31], Const(1, 1)))
-        sm_wins = ~sm_nan & (~sm_any | (sm_key_a > sm_key_m))
-        with m.If(sm_max_go & sm_wins):
-            m.d.sync += [sm_m.eq(a_word), sm_any.eq(1)]
+        if wl > 1:
+            # The wide fold: this cycle's ``sm_wide_n`` words and the
+            # accumulator go through one order-free maximum -- the same
+            # total-order key, a NaN never wins, and with nothing folded
+            # yet the first non-NaN word does -- so the result is the
+            # serial fold's for every region and lane count.
+            sm_left = (n_l - consumed)[:len(n_l)].as_unsigned()
+            sm_wide_n = Signal(range(wl + 1))
+            m.d.comb += sm_wide_n.eq(Mux(sm_left < wl, sm_left, wl))
+            sm_max_go = in_elem & op_smexp & sm_st_max \
+                & (ahave >= 4 * sm_wide_n) & (consumed < n_l)
+            # The running maximum as a chain of expressions, each lane
+            # against the result of the lanes before it (one Signal
+            # assigned per lane would not do: a signal has one value).
+            sm_k = Mux(sm_any, sm_key_m, 0)
+            sm_w = sm_m
+            sm_a = sm_any
+            for j in range(wl):
+                sm_aj = awin[32 * j:32 * (j + 1)]
+                sm_nanj = (sm_aj[23:31] == 255) & sm_aj[:23].any()
+                sm_keyj = Mux(sm_aj[31], ~sm_aj,
+                              Cat(sm_aj[:31], Const(1, 1)))
+                sm_winsj = ~sm_nanj & (~sm_a | (sm_keyj > sm_k)) \
+                    & (sm_wide_n > j)
+                sm_k = Mux(sm_winsj, sm_keyj, sm_k)
+                sm_w = Mux(sm_winsj, sm_aj, sm_w)
+                sm_a = sm_a | sm_winsj
+            with m.If(sm_max_go & sm_a):
+                m.d.sync += [sm_m.eq(sm_w), sm_any.eq(1)]
+        else:
+            sm_max_go = in_elem & op_smexp & sm_st_max & elem_a_ok \
+                & (consumed < n_l)
+            sm_wins = ~sm_nan & (~sm_any | (sm_key_a > sm_key_m))
+            with m.If(sm_max_go & sm_wins):
+                m.d.sync += [sm_m.eq(a_word), sm_any.eq(1)]
 
         # Denominator partials, in-flight tracking, and the fold
         # ladder (the reduction datapath's accumulate/fold pattern on
@@ -1962,25 +2296,53 @@ class VectorUnit(HasTRoomParams, Elaboratable):
 
         for kind, g, unit, sel, go in extra_issues:
             view = unary_view(sel)
+            wj = wide_lane(kind, g)
             m.d.comb += [
-                unit.inp.valid.eq(go),
+                unit.inp.valid.eq(go if wj is None else go | wj[0]),
                 unit.inp.bits.rm.eq(RoundingMode.RNE)
             ]
             if kind == 'add':
-                m.d.comb += [
+                unary_ops = [
                     unit.inp.bits.fn.eq(FPUOperator.ADD),
                     unit.inp.bits.fn_mod.eq(unary_add_fn_mod(view)),
                     unit.inp.bits.in1.eq(unary_add_in1(view)),
                     unit.inp.bits.in2.eq(0),
                     unit.inp.bits.in3.eq(unary_add_in3(view))
                 ]
+                if wj is not None:
+                    # The wide lane's element: the window words, the
+                    # same subtract flag as lane 0's.
+                    with m.If(is_unary):
+                        m.d.comb += unary_ops
+                    with m.Else():
+                        m.d.comb += [
+                            unit.inp.bits.fn.eq(FPUOperator.ADD),
+                            unit.inp.bits.fn_mod.eq(wj[0] & op_sub),
+                            unit.inp.bits.in1.eq(wj[1]),
+                            unit.inp.bits.in2.eq(0),
+                            unit.inp.bits.in3.eq(wj[2])
+                        ]
+                else:
+                    m.d.comb += unary_ops
             else:
-                m.d.comb += [
+                unary_ops = [
                     unit.inp.bits.fn.eq(FPUOperator.MUL),
                     unit.inp.bits.in1.eq(unary_mul_in1(view)),
                     unit.inp.bits.in2.eq(unary_mul_in2(view)),
                     unit.inp.bits.in3.eq(0)
                 ]
+                if wj is not None:
+                    with m.If(is_unary):
+                        m.d.comb += unary_ops
+                    with m.Else():
+                        m.d.comb += [
+                            unit.inp.bits.fn.eq(FPUOperator.MUL),
+                            unit.inp.bits.in1.eq(wj[1]),
+                            unit.inp.bits.in2.eq(wj[2]),
+                            unit.inp.bits.in3.eq(0)
+                        ]
+                else:
+                    m.d.comb += unary_ops
 
         view_add0 = unary_view(sel_add0)
         view_mul0 = unary_view(sel_mul0)
@@ -2002,7 +2364,7 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         #
         # Reuse the multiplier groups as separately rounded stages.
         # SCALE retains its frozen shared-FPU/Newton sequence.
-        q_pipeline = self.vec_quant_pipe and fmul1 is not None
+        # (q_pipeline is the units' predicate, defined with the units.)
         q_step = Signal(5)
         q_wait = Signal()
         q_valid = Signal(6)  # words of this segment read from A
@@ -2057,6 +2419,23 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         q_st_next = Signal()
         q_lookahead = (Const(q_pipeline) & op_q_act & ~op_q_mul
                        & (n_l >= 128) & (n_l[:5] == 0))
+        # The two-lane direct quantizer (the wide fabric): the plain
+        # VEC_QUANT_ACT under the lookahead, where no producer chain
+        # runs and the sum unit and the last extra multiplier stand
+        # idle beside the four groups. Its two-step products take two
+        # lanes -- fmul -> fmul1 and fsum -> emu --, the pre-active scan
+        # reads A two words a cycle (16 cycles a segment, inside the
+        # 24-cycle quantize), and the pre-scale chain runs a three-cycle
+        # loop (the step after a capture issues in the capture cycle
+        # from the unit's output), 25 cycles against the quantize's 24:
+        # the segment period is the quantize's, not the chain's. The
+        # staged op, the G4 product and the RMS-fold op (whose chain
+        # occupies fsum and emu) keep one lane and the four-cycle loop.
+        q_wide = wl > 1 and q_pipeline and q_norm_chain
+        if q_wide:
+            q_pair = op_q_act & ~op_q_mul & ~op_q_norm & q_lookahead
+        else:
+            q_pair = Const(0)
         q_more = ((q_seg + 1) << 5) < n_l
         q_next_go = (in_elem & q_lookahead & ~op_q_norm & q_more & elem_a_ok
                      & (q_next_count < 32)
@@ -2089,22 +2468,56 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         # >= 2^126 keeps sc but forces inv = +0.
         q_pre_active = Signal()
         q_pre_done = Signal()
+        # The pair's pre-active scan runs under its own arm, from the
+        # pre-scale's to the LOOKAHEAD promotion: the three-cycle chain
+        # (25 cycles) can end before a slow scan has its 32 words, and
+        # a scan gated on q_pre_active would then stop short with the
+        # promotion waiting on it forever (the four-cycle chain's 32
+        # cycles always covered the one-word scan). Set with the
+        # pre-scale, cleared at the promotion and the accept.
+        q_scan_run = Signal()
         q_act_inv = Signal(32)
         q_act_scale = Signal(32)
         q_scan_buf = Array(Signal(32, name=f'q_scan_{i}') for i in range(32))
         q_scan_count = Signal(range(33))
         q_scan_amax = Signal(31)
-        q_scan_go = (Const(bool(extra_mul)) & in_elem & q_pre_active
+        # A pair reads two window words, so the window must hold two.
+        q_scan_ok = Mux(q_pair, ahave >= 8, elem_a_ok) if q_wide \
+            else elem_a_ok
+        q_scan_go = (Const(bool(extra_mul)) & in_elem
+                     & (Mux(q_pair, q_scan_run, q_pre_active) if q_wide
+                        else q_pre_active)
                      & ~op_q_norm
-                     & (((q_seg + 2) << 5) < n_l) & elem_a_ok
+                     & (((q_seg + 2) << 5) < n_l) & q_scan_ok
                      & (q_scan_count < 32))
         with m.If(q_scan_go):
-            m.d.sync += [
-                q_scan_buf[q_scan_count[:5]].eq(a_word),
-                q_scan_count.eq(q_scan_count + 1),
-            ]
-            with m.If(~next_nan & (next_abs > q_scan_amax)):
-                m.d.sync += q_scan_amax.eq(next_abs)
+            if q_wide:
+                # The pair's second word lands beside the first and the
+                # magnitude fold takes both -- the second against the
+                # first's result; a maximum is order-free, so the fold
+                # is the one-word scan's. The count moves by two under
+                # the pair, and the pair's scan always has whole pairs
+                # (32 words a segment).
+                word2 = awin[32:64]
+                abs2 = word2[:31]
+                nan2 = (word2[23:31] == 255) & word2[:23].any()
+                amax1 = Mux(~next_nan & (next_abs > q_scan_amax),
+                            next_abs, q_scan_amax)
+                m.d.sync += [
+                    q_scan_buf[q_scan_count[:5]].eq(a_word),
+                    q_scan_count.eq(q_scan_count + Mux(q_pair, 2, 1)),
+                    q_scan_amax.eq(
+                        Mux(q_pair & ~nan2 & (abs2 > amax1), abs2, amax1)),
+                ]
+                with m.If(q_pair):
+                    m.d.sync += q_scan_buf[q_scan_count[:5] + 1].eq(word2)
+            else:
+                m.d.sync += [
+                    q_scan_buf[q_scan_count[:5]].eq(a_word),
+                    q_scan_count.eq(q_scan_count + 1),
+                ]
+                with m.If(~next_nan & (next_abs > q_scan_amax)):
+                    m.d.sync += q_scan_amax.eq(next_abs)
         q_scale_amax = Mux(q_pre_active, q_next_amax, q_amax)
         q_scale_running = q_st_scale | q_pre_active
         q_scale_valid = fmul.out.valid
@@ -2118,6 +2531,8 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                       & (q_st_quant | q_st_next) & ~q_pre_active
                       & ~q_pre_done):
                 m.d.sync += [q_pre_active.eq(1), q_step.eq(0), q_wait.eq(0)]
+                if q_wide:
+                    m.d.sync += q_scan_run.eq(1)
 
         # RMS-fold producer chain (VEC_NORM_QUANT_ACT): the normed
         # products y_i = R(R(x_i*s)*w_i) -- the exact words the
@@ -2134,15 +2549,70 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         # in AMAX, q_next during the first segment's scale/quantize,
         # and q_scan once the pre-scale is active; targets switch only
         # at fully retired boundaries, so the t FIFO starts each
-        # target empty.
-        emu = extra_mul[1] if len(extra_mul) >= 2 else None
-        q_norm_chain = q_pipeline and emu is not None
+        # target empty. (emu and q_norm_chain are the units'
+        # predicates, defined with the units.)
+        # VEC_NORM_ROWS' issue/capture terms, defined when the producer
+        # chain's hardware is (the op is rejected at accept otherwise);
+        # the result-packer and credit terms below read them either way.
+        nr_go = nr_ygo = nr_ycap = Const(0)
+        nr_word = Const(0, 32)
+        # The two-word A consumers beside the binary ops and the
+        # maximum fold: the pair's pre-active scan and the two-lane
+        # NORM_ROWS' first stage (never both).
+        a_two_go = Const(0)
+        if q_wide:
+            a_two_go = a_two_go | (q_scan_go & q_pair)
         if q_norm_chain:
-            q_ntf = Array(Signal(32, name=f'q_ntf{i}') for i in range(8))
+            q_ntf = Array(Signal(32 * chain_lanes, name=f'q_ntf{i}')
+                          for i in range(8))
             q_nt_head = Signal(3)
             q_nt_tail = Signal(3)
             q_nt_cnt = Signal(4)
             q_niss = Signal(6)
+            # VEC_NORM_ROWS over the same chain and t FIFO: t = R(x*s)
+            # on the sum unit as A words arrive, y = R(t*w) on the last
+            # extra multiplier as the t results surface, every y a
+            # result word through res_q (one credit reserved at the y
+            # issue; the t FIFO absorbs the multiplier latency, so the
+            # t issue needs none). The row counter walks the rscalars
+            # beat: element i of the block takes s[i // rows].
+            # On the wide fabric the op runs at two lanes (chain_lanes
+            # 2): the t stage on fsum and fmul, the y stage on emu and
+            # fmul1, one FIFO entry the pair, one result entry the y
+            # pair -- each element's two rounded products unchanged. A
+            # pair never straddles a row (rows is a multiple of four and
+            # the pairs start at even elements), so both lanes share
+            # the row counter's scalar.
+            nr_pair = chain_lanes == 2
+            nr_iss = Signal(self.lg_act_k + 2)
+            nr_sidx = Signal(self.lg_act_k + 1)
+            nr_row = Signal(range(bw + 1))
+            nr_scalar = Array(rscalars[i * 32:(i + 1) * 32]
+                              for i in range(bw))[nr_row]
+            if nr_pair:
+                nr_a_ok = ahave >= 4 * chain_lanes
+                nr_b_ok = bhave >= 4 * chain_lanes
+            else:
+                nr_a_ok = elem_a_ok
+                nr_b_ok = elem_b_ok
+            nr_go = in_elem & op_norm_rows & oscal_ok & nr_a_ok \
+                & (nr_iss < n_l) & (q_nt_cnt < 5)
+            nr_ygo = in_elem & op_norm_rows & oscal_ok & (q_nt_cnt != 0) \
+                & nr_b_ok & room
+            nr_tcap = in_elem & op_norm_rows & fsum.out.valid
+            nr_ycap = in_elem & op_norm_rows & emu.out.valid
+            if nr_pair:
+                nr_word = Cat(emu.out.bits.data, fmul1.out.bits.data,
+                              Const(0, 32 * (wl - 2)))
+                a_two_go = a_two_go | (op_norm_rows & nr_go)
+            else:
+                nr_word = emu.out.bits.data
+            with m.If(nr_go):
+                m.d.sync += nr_iss.eq(nr_iss + chain_lanes)
+                with m.If((nr_sidx + chain_lanes) == seg_l):
+                    m.d.sync += [nr_sidx.eq(0), nr_row.eq(nr_row + 1)]
+                with m.Else():
+                    m.d.sync += nr_sidx.eq(nr_sidx + chain_lanes)
             # the chain's target: 0 qbuf (AMAX), 1 the next-segment
             # scan, 2 the pre-active scan. A register, not a decode of
             # q_pre_active: the pre-scale completes before the scan's
@@ -2172,15 +2642,30 @@ class VectorUnit(HasTRoomParams, Elaboratable):
             ny_word = emu.out.bits.data
             ny_abs = ny_word[:31]
             ny_nan = (ny_word[23:31] == 255) & ny_word[:23].any()
-            with m.If(q_ntcap):
-                m.d.sync += q_ntf[q_nt_tail].eq(fsum.out.bits.data)
-            m.d.sync += q_nt_tail.eq(q_nt_tail + Mux(q_ntcap, 1, 0))
+            # the FIFO's push and pop: either op's terms (one command
+            # runs at a time, so they are mutually exclusive)
+            t_push = q_ntcap | nr_tcap
+            t_pop = q_ny_go | nr_ygo
+            with m.If(t_push):
+                if nr_pair:
+                    # an entry is a pair: NORM_ROWS' two t words (the
+                    # sum unit's and fmul's, the t stage's units), or
+                    # the quantizer chain's one in the low word
+                    m.d.sync += q_ntf[q_nt_tail].eq(
+                        Cat(fsum.out.bits.data,
+                            Mux(nr_tcap, fmul.out.bits.data, 0)))
+                else:
+                    m.d.sync += q_ntf[q_nt_tail].eq(fsum.out.bits.data)
+            # the head's low word: the quantizer chain's t, NORM_ROWS'
+            # lane 0 (its lane 1 is the entry's high word)
+            t_head_lo = q_ntf[q_nt_head][:32] if nr_pair else q_ntf[q_nt_head]
+            m.d.sync += q_nt_tail.eq(q_nt_tail + Mux(t_push, 1, 0))
             # one statement per counter: a push and a pop (or an issue
             # and a boundary reset) in the same cycle must not override
             # each other (the consume-counter rule)
-            m.d.sync += q_nt_cnt.eq(q_nt_cnt + Mux(q_ntcap, 1, 0) -
-                                    Mux(q_ny_go, 1, 0))
-            m.d.sync += q_nt_head.eq(q_nt_head + Mux(q_ny_go, 1, 0))
+            m.d.sync += q_nt_cnt.eq(q_nt_cnt + Mux(t_push, 1, 0) -
+                                    Mux(t_pop, 1, 0))
+            m.d.sync += q_nt_head.eq(q_nt_head + Mux(t_pop, 1, 0))
             with m.If(q_nycap):
                 with m.If(q_n_amax):
                     pass  # through the q_fill extension below
@@ -2226,10 +2711,34 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         q_cls = q_scale_running & ~q_wait & (q_step == 0)
         q_seed_go = q_cls & ~q_zero & ~q_big
         q_issue = q_scale_running & ~q_wait & (q_step != 0)
-        q_it_go = q_issue & ((q_step == 2) | (q_step == 8))
-        q_sub_go = q_issue & ((q_step == 4) | (q_step == 10))
-        q_upd_go = q_issue & ((q_step == 6) | (q_step == 12))
-        q_sc_go = q_issue & (q_step == 14)
+        if q_wide:
+            # The three-cycle loop, for the pair's pre-active chain:
+            # the step after a capture issues in the capture cycle from
+            # the capturing unit's output (the register still takes the
+            # value; the next step reads the bypass), so each of the
+            # seven dependent steps costs the unit's latency, not the
+            # latency plus a capture cycle. Every rounded operation is
+            # the four-cycle loop's, on the same operands; only the
+            # issue cycle moves. The last capture (the scale product's)
+            # has no successor and ends the chain as before.
+            q_loop = q_pair & q_pre_active & q_wait & (
+                (frec.out.valid & (q_step == 1))
+                | (extra_mul[0].out.valid
+                   & ((q_step == 3) | (q_step == 7) | (q_step == 9)
+                      | (q_step == 13)))
+                | (fadd.out.valid & ((q_step == 5) | (q_step == 11))))
+            q_it_go = q_issue & ((q_step == 2) | (q_step == 8)) \
+                | (q_loop & ((q_step == 1) | (q_step == 7)))
+            q_sub_go = q_issue & ((q_step == 4) | (q_step == 10)) \
+                | (q_loop & ((q_step == 3) | (q_step == 9)))
+            q_upd_go = q_issue & ((q_step == 6) | (q_step == 12)) \
+                | (q_loop & ((q_step == 5) | (q_step == 11)))
+            q_sc_go = q_issue & (q_step == 14) | (q_loop & (q_step == 13))
+        else:
+            q_it_go = q_issue & ((q_step == 2) | (q_step == 8))
+            q_sub_go = q_issue & ((q_step == 4) | (q_step == 10))
+            q_upd_go = q_issue & ((q_step == 6) | (q_step == 12))
+            q_sc_go = q_issue & (q_step == 14)
         q_it_cap = q_wait & ((q_step == 3) | (q_step == 9))
         q_sub_cap = q_wait & ((q_step == 5) | (q_step == 11))
         q_upd_cap = q_wait & ((q_step == 7) | (q_step == 13))
@@ -2253,6 +2762,21 @@ class VectorUnit(HasTRoomParams, Elaboratable):
             m.d.sync += q_pipe_valid.eq(q_cap1)
             with m.If(q_cap1):
                 m.d.sync += q_pipe_data.eq(fmul.out.bits.data)
+            if q_wide:
+                # The second lane: fsum's first product registers beside
+                # fmul's (the lane issues in fmul's cycles, so its
+                # result lands with fmul's) and the last extra
+                # multiplier takes the second step in fmul1's; its
+                # result returns with fmul1's (the units share the
+                # latency and were issued together).
+                q_pipe1_valid = Signal()
+                q_pipe1_data = Signal(32)
+                m.d.sync += q_pipe1_valid.eq(q_cap1 & q_pair)
+                with m.If(q_cap1 & q_pair):
+                    m.d.sync += q_pipe1_data.eq(fsum.out.bits.data)
+                q_m2_go1 = in_elem & q_any & q_st_quant & q_pipe1_valid
+            else:
+                q_m2_go1 = Const(0)
         else:
             q_m1_go = in_elem & q_any & q_st_quant & (q_idx < 32) \
                 & ~q_pe & ~q_pewait & (q_grp_new & q_room | ~q_grp_new)
@@ -2262,7 +2786,10 @@ class VectorUnit(HasTRoomParams, Elaboratable):
             q_cap2 = in_elem & q_any & q_st_quant & q_pe & q_pewait \
                 & fmul.out.valid
             q_product = fmul.out.bits.data
-        q_word_done = q_cap2 & (q_bcnt == 3)
+        if q_wide:
+            q_word_done = q_cap2 & Mux(q_pair, q_bcnt == 2, q_bcnt == 3)
+        else:
+            q_word_done = q_cap2 & (q_bcnt == 3)
         q_drain_go = in_elem & op_quant & q_st_drain & room \
             & (q_didx < (q_total - q_qwords).as_unsigned())
 
@@ -2286,7 +2813,37 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         q_byte = Mux(q_product[31],
                      Mux(qp_sat, Const(0x80, 8), (-qp_val)[:8].as_unsigned()),
                      Mux(qp_sat, Const(0x7f, 8), qp_val))
-        q_next_bytes = (q_bytes >> 8) | (q_byte << 24)
+        if q_wide:
+            # The second lane's byte: the same bounded RNE helper on
+            # the last extra multiplier's result, taken in fmul1's
+            # capture cycle. A capture assembles two bytes -- lane 0
+            # then lane 1, element order -- and the int16 sum adds
+            # both (exact integers); a word completes every second
+            # capture, and the record buffer shifts by the pair.
+            q_product1 = emu.out.bits.data
+            qp1_e = q_product1[23:31]
+            qp1_man = Cat(q_product1[:23], Const(1, 1))
+            qp1_sh = (Const(150, 9) - qp1_e.as_signed())[:5].as_unsigned()
+            qp1_k = (qp1_sh - Const(1, 5)).as_unsigned()
+            qp1_ip = (qp1_man >> qp1_sh)[:8]
+            qp1_guard = (qp1_man >> qp1_k)[0]
+            qp1_sticky = (qp1_man
+                          << (Const(24, 6) - qp1_k).as_unsigned())[:24].any()
+            qp1_rne = qp1_ip[:8] + Mux(qp1_guard
+                                       & (qp1_sticky | qp1_ip[0]), Const(
+                                           1, 8), Const(0, 8))
+            qp1_val = Mux(qp1_e < 126, Const(0, 8),
+                          Mux(qp1_rne > 127, Const(127, 8), qp1_rne[:8]))
+            qp1_sat = qp1_e >= 134
+            q_byte1 = Mux(q_product1[31],
+                          Mux(qp1_sat, Const(0x80, 8),
+                              (-qp1_val)[:8].as_unsigned()),
+                          Mux(qp1_sat, Const(0x7f, 8), qp1_val))
+            q_next_bytes = Mux(
+                q_pair, (q_bytes >> 16) | (q_byte1 << 24) | (q_byte << 16),
+                (q_bytes >> 8) | (q_byte << 24))
+        else:
+            q_next_bytes = (q_bytes >> 8) | (q_byte << 24)
         q_enq_valid = q_word_done | q_drain_go
         q_enq_word = Mux(q_word_done, q_next_bytes, qm_r.data)
 
@@ -2372,16 +2929,29 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                 m.d.sync += q_sc.eq(q_scale_data)
             with m.If(fadd.out.valid & q_sub_cap):
                 m.d.sync += q_t.eq(fadd.out.bits.data)
-            with m.If((frec.out.valid & (q_step == 1))
-                      | (q_scale_valid & (q_it_cap | q_upd_cap))
-                      | (fadd.out.valid & q_sub_cap)):
-                m.d.sync += [q_step.eq(q_step + 1), q_wait.eq(0)]
+            if q_wide:
+                with m.If(q_loop):
+                    # the direct issue: the step counter skips the
+                    # issue cycle and the chain keeps waiting
+                    m.d.sync += [q_step.eq(q_step + 2), q_wait.eq(1)]
+                with m.Elif((frec.out.valid & (q_step == 1))
+                            | (q_scale_valid & (q_it_cap | q_upd_cap))
+                            | (fadd.out.valid & q_sub_cap)):
+                    m.d.sync += [q_step.eq(q_step + 1), q_wait.eq(0)]
+            else:
+                with m.If((frec.out.valid & (q_step == 1))
+                          | (q_scale_valid & (q_it_cap | q_upd_cap))
+                          | (fadd.out.valid & q_sub_cap)):
+                    m.d.sync += [q_step.eq(q_step + 1), q_wait.eq(0)]
         q_scale_done = (q_cls & q_zero) | (q_scale_valid & q_sc_cap)
         with m.If(q_pre_active & q_scale_done):
             m.d.sync += [q_pre_active.eq(0), q_pre_done.eq(1)]
         if q_pipeline:
             with m.If(q_m1_go):
-                m.d.sync += q_idx.eq(q_idx + 1)
+                if q_wide:
+                    m.d.sync += q_idx.eq(q_idx + Mux(q_pair, 2, 1))
+                else:
+                    m.d.sync += q_idx.eq(q_idx + 1)
         else:
             with m.If(q_m1_go):
                 m.d.sync += q_pewait.eq(1)
@@ -2393,21 +2963,43 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                 ]
             with m.If(q_m2_go):
                 m.d.sync += q_pewait.eq(1)
-        with m.If(q_cap2):
-            m.d.sync += [
-                q_bytes.eq(q_next_bytes),
-                q_bcnt.eq(q_bcnt + 1),
-                q_ccnt.eq(q_ccnt + 1),
-                q_sum.eq(q_sum + q_byte.as_signed()),
-                q_pe.eq(0),
-                q_pewait.eq(0),
-            ]
-            if not q_pipeline:
-                m.d.sync += q_idx.eq(q_idx + 1)
-        # Direct-mode record capture: the completed word shifts in at
-        # the top of the segment buffer (dead state in staged mode).
-        with m.If(q_word_done):
-            m.d.sync += q_actbuf.eq(Cat(q_actbuf[32:], q_next_bytes))
+        if q_wide:
+            with m.If(q_cap2):
+                m.d.sync += [
+                    q_bytes.eq(q_next_bytes),
+                    q_bcnt.eq(q_bcnt + Mux(q_pair, 2, 1)),
+                    q_ccnt.eq(q_ccnt + Mux(q_pair, 2, 1)),
+                    q_sum.eq(q_sum + q_byte.as_signed()
+                             + Mux(q_pair, q_byte1.as_signed(), 0)),
+                    q_pe.eq(0),
+                    q_pewait.eq(0),
+                ]
+                if not q_pipeline:
+                    m.d.sync += q_idx.eq(q_idx + 1)
+            # Direct-mode record capture: the completed word shifts in at
+            # the top of the segment buffer (dead state in staged mode);
+            # under the pair each capture shifts the new pair in the same
+            # way, sixteen times a segment.
+            with m.If(q_word_done | (q_cap2 & q_pair)):
+                m.d.sync += q_actbuf.eq(
+                    Mux(q_pair, Cat(q_actbuf[16:], q_next_bytes[16:32]),
+                        Cat(q_actbuf[32:], q_next_bytes)))
+        else:
+            with m.If(q_cap2):
+                m.d.sync += [
+                    q_bytes.eq(q_next_bytes),
+                    q_bcnt.eq(q_bcnt + 1),
+                    q_ccnt.eq(q_ccnt + 1),
+                    q_sum.eq(q_sum + q_byte.as_signed()),
+                    q_pe.eq(0),
+                    q_pewait.eq(0),
+                ]
+                if not q_pipeline:
+                    m.d.sync += q_idx.eq(q_idx + 1)
+            # Direct-mode record capture: the completed word shifts in at
+            # the top of the segment buffer (dead state in staged mode).
+            with m.If(q_word_done):
+                m.d.sync += q_actbuf.eq(Cat(q_actbuf[32:], q_next_bytes))
         with m.If(in_elem & op_quant & q_st_meta & (q_mstep < 2)):
             m.d.sync += q_mstep.eq(q_mstep + 1)
         with m.If(q_drain_go):
@@ -2429,6 +3021,8 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                         q_scan_count.eq(0),
                         q_scan_amax.eq(0)
                     ]
+                    if q_wide:
+                        m.d.sync += q_scan_run.eq(0)
                     m.d.sync += [q_arm.eq(0), q_seg.eq(0), q_didx.eq(0)]
                     m.next = 'AMAX'
             with m.State('AMAX'):
@@ -2504,7 +3098,10 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                         op_q_norm,
                         q_pre_done & ((q_scan_count == 32)
                                       | ~(((q_seg + 2) << 5) < n_l)),
-                        q_pre_done)
+                        Mux(q_pair,
+                            q_pre_done & ((q_scan_count == 32)
+                                          | ~(((q_seg + 2) << 5) < n_l)),
+                            q_pre_done) if q_wide else q_pre_done)
                 else:
                     q_lh_enter = q_pre_done
                 with m.If(q_lh_enter if extra_mul else q_next_count == 32):
@@ -2536,6 +3133,9 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                             q_ccnt.eq(0),
                             q_bcnt.eq(0),
                         ]
+                        if q_wide:
+                            # the scan's arm ends with the promotion
+                            m.d.sync += q_scan_run.eq(0)
                         m.next = 'QUANT'
                     else:
                         m.next = 'SCALE'
@@ -2548,14 +3148,30 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                              (q_total - q_qwords).as_unsigned())):
                     m.next = 'QIDLE'
 
-        m.d.comb += [
-            res_q.enq.valid.eq(is_add_op & fadd.out.valid
-                               | is_mul_op & fmul.out.valid
-                               | is_unary & un_drain_go
-                               | op_quant & q_enq_valid
-                               | op_f16 & f16n.out_valid
-                               | op_pswap & pswap_push),
-            res_q.enq.bits.val.eq(
+        if wl > 1:
+            # A wide entry: the class's lanes in issue order from the
+            # low word, zero above (the entry's count at the packer
+            # never reaches the padding); one-word producers fill
+            # lane 0 alone.
+            add_res = Cat(*(u.out.bits.data for u in add_w[:add_lanes]),
+                          Const(0, 32 * (wl - add_lanes)))
+            mul_res = Cat(*(u.out.bits.data for u in mul_w[:mul_lanes]),
+                          Const(0, 32 * (wl - mul_lanes)))
+            one_pad = Const(0, 32 * (wl - 1))
+            res_val = Mux(
+                op_norm_rows, nr_word,
+                Mux(
+                    is_unary, Cat(un_drain_word, one_pad),
+                    Mux(
+                        op_quant, Cat(q_enq_word, one_pad),
+                        Mux(
+                            op_f16, Cat(f16n.out, Const(0, 16), one_pad),
+                            Mux(
+                                op_pswap, Cat(pswap_word, one_pad),
+                                Mux(is_add_op, add_res, mul_res))))))
+        else:
+            res_val = Mux(
+                op_norm_rows, nr_word,
                 Mux(
                     is_unary, un_drain_word,
                     Mux(
@@ -2565,7 +3181,16 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                             Mux(
                                 op_pswap, pswap_word,
                                 Mux(is_add_op, fadd.out.bits.data,
-                                    fmul.out.bits.data)))))),
+                                    fmul.out.bits.data))))))
+        m.d.comb += [
+            res_q.enq.valid.eq(is_add_op & fadd.out.valid
+                               | is_mul_op & fmul.out.valid
+                               | is_unary & un_drain_go
+                               | op_quant & q_enq_valid
+                               | op_f16 & f16n.out_valid
+                               | op_pswap & pswap_push
+                               | (op_norm_rows & nr_ycap)),
+            res_q.enq.bits.val.eq(res_val),
             res_q.deq.ready.eq(take),
         ]
 
@@ -2589,8 +3214,18 @@ class VectorUnit(HasTRoomParams, Elaboratable):
             & sq_room
         sum_add_go = running & op_sum & elem_a_ok & (add_iss < n_l) \
             & (pend_cnt < 4)
+        # RDC_SUMSQ_SEG: at a row boundary (add_iss == seg_target) the
+        # accumulates hold until the in-flight ones retire and the
+        # row's fold has run; the squares keep flowing into sq_q
+        # behind them. srow counts the rows folded, seg_target the
+        # global add_iss of the next boundary (seg_l, then += seg_l),
+        # and seg_words the rows' results as the output beat's words.
+        srow = Signal(range(bw + 1))
+        seg_target = Signal(self.lg_act_k + 2)
+        seg_words = Array(Signal(32, name=f'seg_word{i}') for i in range(bw))
+        seg_hold = op_sumsq_seg & (add_iss == seg_target)
         sumsq_add_go = running & op_sumsq & sq_q.deq.valid \
-            & (add_iss < n_l) & (pend_cnt < 4)
+            & (add_iss < n_l) & (pend_cnt < 4) & ~seg_hold
 
         fold_v = [Signal(32, name=f'fold_v{i}') for i in range(3)]
         fold_arr = Array(fold_v)
@@ -2605,12 +3240,29 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         # only inside a running sum reduction -- without the state and
         # op gates the idle add_iss == n_l == 0 condition would launch
         # phantom folds whose stale results could corrupt the next
-        # command's partials.
+        # command's partials. The segmented reduction launches one fold
+        # per row boundary; the last row's is the command's (add_iss ==
+        # n_l) and writes the assembled beat, the others land in
+        # seg_words, zero the partials for the next row, and move the
+        # boundary.
         fold_run = in_rdc & (op_sum | op_sumsq)
-        fold1_go = fold_run & (add_iss == n_l) & (pend_cnt == 0) \
+        fold_due = (add_iss == n_l) | seg_hold
+        seg_last = op_sumsq_seg & (add_iss == n_l)
+        seg_cap = op_sumsq_seg & (fold_ret == 3) & ~seg_last
+        fold1_go = fold_run & fold_due & (pend_cnt == 0) \
             & (fold_iss == 0)
         fold2_go = fold_run & (fold_iss == 1)
         foldff_go = fold_run & (fold_iss == 2) & (fold_ret == 2)
+        with m.If(seg_cap):
+            m.d.sync += seg_words[srow].eq(fold_v[2])
+            m.d.sync += [
+                srow.eq(srow + 1),
+                seg_target.eq(seg_target + seg_l),
+                fold_iss.eq(0),
+                fold_ret.eq(0),
+            ]
+            for i in range(4):
+                m.d.sync += part[i].eq(0)
 
         max_iss = Signal(self.lg_act_k + 2)
         max_first = max_iss == 0
@@ -2649,7 +3301,8 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                                       | fold2_go | foldff_go
                                       | un_add_go0 | q_sub_go)
         if fadd1 is not None:
-            m.d.comb += fadd1.inp.valid.eq(un_add_go1)
+            m.d.comb += fadd1.inp.valid.eq(
+                un_add_go1 if wa1 is None else un_add_go1 | wa1[0])
         # Unary add issues: the exp2 fraction subtract x - float32(i)
         # and the Newton corrections 2.0 - t / 1.5 - t subtract; the
         # exp2 Horner steps add; SILU's fraction subtract and Newton
@@ -2659,8 +3312,20 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                                                & unary_add_fn_mod(view_add0))
                                             | q_sub_go)
         if fadd1 is not None:
-            m.d.comb += fadd1.inp.bits.fn_mod.eq(un_add_go1
-                                                 & unary_add_fn_mod(view_add1))
+            m.d.comb += fadd1.inp.bits.fn_mod.eq(
+                (un_add_go1 & unary_add_fn_mod(view_add1))
+                if wa1 is None else
+                (un_add_go1 & unary_add_fn_mod(view_add1))
+                | (wa1[0] & op_sub))
+        # The wide add lane on the second group: outside the unary ops
+        # its operands are window words 1 (the unary branch below
+        # overrides them, and no other user drives fadd1).
+        if wa1 is not None:
+            with m.If(~is_unary):
+                m.d.comb += [
+                    fadd1.inp.bits.in1.eq(wa1[1]),
+                    fadd1.inp.bits.in3.eq(wa1[2]),
+                ]
         with m.If(is_unary):
             # fadd: the winning group-0 context's fraction subtract or
             # Horner add, or the Newton correction.
@@ -2676,7 +3341,13 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         with m.Elif(q_sub_go):
             m.d.comb += [
                 fadd.inp.bits.in1.eq(Const(0x40000000, 32)),
-                fadd.inp.bits.in3.eq(q_t)
+                # The loop's subtract reads the chain multiplier's
+                # product directly in the capture cycle (the wide
+                # fabric's pair; the register lags one cycle).
+                fadd.inp.bits.in3.eq(
+                    Mux(q_loop & ((q_step == 3) | (q_step == 9)),
+                        extra_mul[0].out.bits.data, q_t)
+                    if q_wide else q_t),
             ]
         with m.Elif(elem_add_go):
             m.d.comb += [
@@ -2710,8 +3381,20 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                                          & ~q_pre_active) | q_m1_go
                                       | (Const(0) if q_pipeline else q_m2_go))
         if fmul1 is not None:
-            m.d.comb += fmul1.inp.valid.eq(un_mul_go1 | (
-                q_m2_go if q_pipeline else Const(0)))
+            m.d.comb += fmul1.inp.valid.eq(
+                un_mul_go1 | (q_m2_go if q_pipeline else Const(0))
+                if wm1 is None else
+                un_mul_go1 | (q_m2_go if q_pipeline else Const(0)) | wm1[0])
+        # The wide multiply lane on the second group: outside the
+        # unary ops its operands are window words 1 (the unary branch
+        # and the quantizer's second product step below override them;
+        # the other quant branches leave the unit idle).
+        if wm1 is not None:
+            with m.If(~is_unary):
+                m.d.comb += [
+                    fmul1.inp.bits.in1.eq(wm1[1]),
+                    fmul1.inp.bits.in2.eq(wm1[2]),
+                ]
         with m.If(is_unary):
             # fmul: the winning group-0 context's seed-refinement
             # products in the model's fixed operand order, and the
@@ -2800,15 +3483,34 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         #
         if extra_mul:
             scale_mul = extra_mul[0]
+            if q_wide:
+                # The loop's bypasses: the step issued in a capture
+                # cycle reads the captured value from the unit's output
+                # -- the seed's y from the reciprocal seed block (the
+                # capture of step 1), an updated y from this
+                # multiplier (steps 7 and 13), a new t from the adder
+                # (steps 5 and 11) -- where the four-cycle loop's step
+                # reads the register a cycle later. The same rounded
+                # value on the same operands.
+                q_bp_y = q_loop & ((q_step == 1) | (q_step == 7))
+                q_bp_t = q_loop & ((q_step == 5) | (q_step == 11))
+                chain_y = Mux(q_bp_y,
+                              Mux(q_step == 1, frec.out.bits.data,
+                                  scale_mul.out.bits.data), q_y)
+                chain_t = Mux(q_bp_t, fadd.out.bits.data, q_t)
+            else:
+                chain_y = q_y
+                chain_t = q_t
             with m.If(q_pre_active):
                 m.d.comb += [
                     scale_mul.inp.valid.eq(q_it_go | q_upd_go | q_sc_go),
                     scale_mul.inp.bits.fn.eq(FPUOperator.MUL),
                     scale_mul.inp.bits.rm.eq(RoundingMode.RNE),
-                    scale_mul.inp.bits.in1.eq(Mux(q_upd_go, q_y,
+                    scale_mul.inp.bits.in1.eq(Mux(q_upd_go, chain_y,
                                                   q_scale_amax)),
                     scale_mul.inp.bits.in2.eq(
-                        Mux(q_it_go, q_y, Mux(q_sc_go, INV127_BITS, q_t))),
+                        Mux(q_it_go, chain_y,
+                            Mux(q_sc_go, INV127_BITS, chain_t))),
                     scale_mul.inp.bits.in3.eq(0),
                 ]
 
@@ -2834,8 +3536,83 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                     emu.inp.bits.fn.eq(FPUOperator.MUL),
                     emu.inp.bits.fn_mod.eq(0),
                     emu.inp.bits.rm.eq(RoundingMode.RNE),
-                    emu.inp.bits.in1.eq(q_ntf[q_nt_head]),
+                    emu.inp.bits.in1.eq(t_head_lo),
                     emu.inp.bits.in2.eq(b_word),
+                    emu.inp.bits.in3.eq(0),
+                ]
+            # VEC_NORM_ROWS: the same two stages on the whole block,
+            # the first multiply's scalar the row counter's word of the
+            # rscalars beat (the contexts are idle here too). At two
+            # lanes the second t stage is fmul on window word 1 and the
+            # second y stage fmul1 on the entry's high word and B's
+            # word 1; the units are idle here (no binary op, no
+            # quantize step, runs under this op).
+            with m.If(op_norm_rows):
+                m.d.comb += [
+                    fsum.inp.valid.eq(nr_go),
+                    fsum.inp.bits.fn.eq(FPUOperator.MUL),
+                    fsum.inp.bits.fn_mod.eq(0),
+                    fsum.inp.bits.rm.eq(RoundingMode.RNE),
+                    fsum.inp.bits.in1.eq(a_word),
+                    fsum.inp.bits.in2.eq(nr_scalar),
+                    fsum.inp.bits.in3.eq(0),
+                ]
+                if nr_pair:
+                    m.d.comb += [
+                        fmul.inp.valid.eq(nr_go),
+                        fmul.inp.bits.fn.eq(FPUOperator.MUL),
+                        fmul.inp.bits.fn_mod.eq(0),
+                        fmul.inp.bits.rm.eq(RoundingMode.RNE),
+                        fmul.inp.bits.in1.eq(awin[32:64]),
+                        fmul.inp.bits.in2.eq(nr_scalar),
+                        fmul.inp.bits.in3.eq(0),
+                    ]
+            with m.If(op_norm_rows & nr_ygo):
+                m.d.comb += [
+                    emu.inp.valid.eq(nr_ygo),
+                    emu.inp.bits.fn.eq(FPUOperator.MUL),
+                    emu.inp.bits.fn_mod.eq(0),
+                    emu.inp.bits.rm.eq(RoundingMode.RNE),
+                    emu.inp.bits.in1.eq(t_head_lo),
+                    emu.inp.bits.in2.eq(b_word),
+                    emu.inp.bits.in3.eq(0),
+                ]
+                if nr_pair:
+                    m.d.comb += [
+                        fmul1.inp.valid.eq(nr_ygo),
+                        fmul1.inp.bits.fn.eq(FPUOperator.MUL),
+                        fmul1.inp.bits.fn_mod.eq(0),
+                        fmul1.inp.bits.rm.eq(RoundingMode.RNE),
+                        fmul1.inp.bits.in1.eq(q_ntf[q_nt_head][32:64]),
+                        fmul1.inp.bits.in2.eq(bwin[32:64]),
+                        fmul1.inp.bits.in3.eq(0),
+                    ]
+
+        # The two-lane quantizer's second lane: fsum takes the first
+        # product step's odd element (fmul's step, on qbuf's next word)
+        # and the last extra multiplier its second (fmul1's, on the
+        # registered first product). Idle units under the plain direct
+        # op: no producer chain, no binary op, no quantize step of
+        # their own.
+        if q_wide:
+            with m.If(q_pair & q_st_quant):
+                m.d.comb += [
+                    fsum.inp.valid.eq(q_m1_go),
+                    fsum.inp.bits.fn.eq(FPUOperator.MUL),
+                    fsum.inp.bits.fn_mod.eq(0),
+                    fsum.inp.bits.rm.eq(RoundingMode.RNE),
+                    fsum.inp.bits.in1.eq(qbuf[q_idx + 1]),
+                    fsum.inp.bits.in2.eq(q_act_inv),
+                    fsum.inp.bits.in3.eq(0),
+                ]
+            with m.If(q_pair & q_st_quant & q_m2_go1):
+                m.d.comb += [
+                    emu.inp.valid.eq(q_m2_go1),
+                    emu.inp.bits.fn.eq(FPUOperator.MUL),
+                    emu.inp.bits.fn_mod.eq(0),
+                    emu.inp.bits.rm.eq(RoundingMode.RNE),
+                    emu.inp.bits.in1.eq(q_pipe1_data),
+                    emu.inp.bits.in2.eq(Const(F127_BITS, 32)),
                     emu.inp.bits.in3.eq(0),
                 ]
 
@@ -2879,7 +3656,43 @@ class VectorUnit(HasTRoomParams, Elaboratable):
             | max_go | un_go | q_max_go | q_pgo | f16_go | pswap_go | sm_max_go \
             | q_next_go | q_scan_go
         if q_norm_chain:
-            consume_a = consume_a | q_nt_go
+            consume_a = consume_a | q_nt_go | nr_go
+        # Words the cycle's consumer takes from the A window, and the
+        # window's shift. At one lane every consumer takes one word.
+        # On the wide fabric a wide consumer takes its element count of
+        # the cycle -- the binary ops' ``wide_n``, the maximum fold's,
+        # or a two-lane chain's pair -- and the window shifts by the
+        # consumer's whole lane count: the count is short only on a
+        # command's last group, after which nothing reads the window
+        # (the next accept resets it; VEC_SMEXP rewinds it), so the
+        # words past the short group may drop.
+        a_take_n = 1
+        a_shift = awin >> 32
+        b_take_n = 1
+        b_shift = bwin >> 32
+        if wl > 1:
+            a_wide = elem_add_go | elem_mul_go
+            a_two = a_two_go
+            a_take_n = Signal(range(wl + 1))
+            m.d.comb += a_take_n.eq(
+                Mux(a_wide, wide_n,
+                    Mux(sm_max_go, sm_wide_n, Mux(a_two, 2, 1))))
+            a_shift = Mux(a_two, awin >> 64,
+                          Mux(sm_max_go, awin >> (32 * wl),
+                              Mux(a_wide & is_add_op,
+                                  awin >> (32 * add_lanes),
+                                  Mux(a_wide & is_mul_op,
+                                      awin >> (32 * mul_lanes), awin >> 32))))
+            b_wide = binary_b & (elem_add_go | elem_mul_go)
+            b_two = (op_norm_rows & nr_ygo) if chain_lanes == 2 \
+                else Const(0)
+            b_take_n = Signal(range(wl + 1))
+            m.d.comb += b_take_n.eq(Mux(b_wide, wide_n, Mux(b_two, 2, 1)))
+            b_shift = Mux(
+                b_two, bwin >> 64,
+                Mux(b_wide & is_add_op, bwin >> (32 * add_lanes),
+                    Mux(b_wide & is_mul_op, bwin >> (32 * mul_lanes),
+                        bwin >> 32)))
         if pf:
             # The window's last word consumed with a beat held: the
             # held beat becomes the window, full, in the same cycle
@@ -2889,54 +3702,105 @@ class VectorUnit(HasTRoomParams, Elaboratable):
             # non-empty window, and the rule above takes it at the
             # window's last word -- but if one ever did, it refills
             # the window here rather than stalling forever.
-            a_take = consume_a & (ahave == 4) & apre_ok
-            with m.If(a_take | ((ahave == 0) & apre_ok)):
-                m.d.sync += [
-                    awin.eq(apre),
-                    ahave.eq(bb),
-                    apre_ok.eq(0),
-                ]
-            with m.Elif(consume_a):
-                m.d.sync += [
-                    awin.eq(awin >> 32),
-                    ahave.eq(ahave - 4),
-                ]
+            if wl > 1:
+                # ... and a response filling the window in the cycle
+                # the consume empties it (the routing above) owns the
+                # window that cycle: no shift over the new beat.
+                a_take = consume_a & (ahave == 4 * a_take_n) & apre_ok
+                a_resp_fill = rd_pend & self.tmem_rresp.fire & ~rd_o \
+                    & ~rd_b & a_consume_any & (ahave == 4 * a_consume_n)
+                with m.If(a_resp_fill):
+                    pass
+                with m.Elif(a_take | ((ahave == 0) & apre_ok)):
+                    m.d.sync += [
+                        awin.eq(apre),
+                        ahave.eq(bb),
+                        apre_ok.eq(0),
+                    ]
+                with m.Elif(consume_a):
+                    m.d.sync += [
+                        awin.eq(a_shift),
+                        ahave.eq(ahave - 4 * a_take_n),
+                    ]
+            else:
+                a_take = consume_a & (ahave == 4) & apre_ok
+                with m.If(a_take | ((ahave == 0) & apre_ok)):
+                    m.d.sync += [
+                        awin.eq(apre),
+                        ahave.eq(bb),
+                        apre_ok.eq(0),
+                    ]
+                with m.Elif(consume_a):
+                    m.d.sync += [
+                        awin.eq(a_shift),
+                        ahave.eq(ahave - 4 * a_take_n),
+                    ]
             with m.If(consume_a):
                 m.d.sync += [
-                    consumed.eq(consumed + 1),
-                    self.elements.eq(self.elements + 1),
+                    consumed.eq(consumed + a_take_n),
+                    self.elements.eq(self.elements + a_take_n),
                 ]
         else:
             with m.If(consume_a):
                 m.d.sync += [
-                    awin.eq(awin >> 32),
-                    ahave.eq(ahave - 4),
-                    consumed.eq(consumed + 1),
-                    self.elements.eq(self.elements + 1),
+                    awin.eq(a_shift),
+                    ahave.eq(ahave - 4 * a_take_n),
+                    consumed.eq(consumed + a_take_n),
+                    self.elements.eq(self.elements + a_take_n),
                 ]
         q_nb_go = elem_add_go | elem_mul_go | q_pgo
         if q_norm_chain:
             q_nb_go = q_nb_go | q_ny_go
         # The unary accept is a B consumer only for VEC_SILU_GLU (one
         # word per accept, in lockstep with the A window's shift).
-        b_consume = (binary_b & q_nb_go) | (un_go & op_silu_glu)
+        b_consume = (binary_b & q_nb_go) | (un_go & op_silu_glu) \
+            | (op_norm_rows & nr_ygo)
+        if wl > 1:
+            # the response routing's view of this cycle's consumers
+            m.d.comb += [
+                a_consume_any.eq(consume_a),
+                a_consume_n.eq(a_take_n),
+                b_consume_any.eq(b_consume),
+                b_consume_n.eq(b_take_n),
+            ]
         if pf:
-            b_take = b_consume & (bhave == 4) & bpre_ok
-            with m.If(b_take | ((bhave == 0) & bpre_ok)):
-                m.d.sync += [
-                    bwin.eq(bpre),
-                    bhave.eq(bb),
-                    bpre_ok.eq(0),
-                ]
-            with m.Elif(b_consume):
-                m.d.sync += [bwin.eq(bwin >> 32), bhave.eq(bhave - 4)]
+            if wl > 1:
+                b_take = b_consume & (bhave == 4 * b_take_n) & bpre_ok
+                b_resp_fill = rd_pend & self.tmem_rresp.fire & ~rd_o \
+                    & rd_b & b_consume_any & (bhave == 4 * b_consume_n)
+                with m.If(b_resp_fill):
+                    pass
+                with m.Elif(b_take | ((bhave == 0) & bpre_ok)):
+                    m.d.sync += [
+                        bwin.eq(bpre),
+                        bhave.eq(bb),
+                        bpre_ok.eq(0),
+                    ]
+                with m.Elif(b_consume):
+                    m.d.sync += [bwin.eq(b_shift),
+                                 bhave.eq(bhave - 4 * b_take_n)]
+            else:
+                b_take = b_consume & (bhave == 4) & bpre_ok
+                with m.If(b_take | ((bhave == 0) & bpre_ok)):
+                    m.d.sync += [
+                        bwin.eq(bpre),
+                        bhave.eq(bb),
+                        bpre_ok.eq(0),
+                    ]
+                with m.Elif(b_consume):
+                    m.d.sync += [bwin.eq(b_shift),
+                                 bhave.eq(bhave - 4 * b_take_n)]
         else:
             with m.If(b_consume):
-                m.d.sync += [bwin.eq(bwin >> 32), bhave.eq(bhave - 4)]
+                m.d.sync += [bwin.eq(b_shift), bhave.eq(bhave - 4 * b_take_n)]
 
-        m.d.sync += issued.eq(
-            issued + Mux(elem_add_go | elem_mul_go | un_go
-                         | f16_go | pswap_go, 1, 0))
+        if wl > 1:
+            issued_n = Mux(elem_add_go | elem_mul_go, wide_n,
+                           Mux(un_go | f16_go | pswap_go, 1, 0))
+        else:
+            issued_n = Mux(elem_add_go | elem_mul_go | un_go
+                           | f16_go | pswap_go, 1, 0)
+        m.d.sync += issued.eq(issued + issued_n)
         m.d.sync += res_inflight.eq(
             res_inflight +
             Mux(elem_add_go | elem_mul_go
@@ -2946,8 +3810,8 @@ class VectorUnit(HasTRoomParams, Elaboratable):
             # records never enter res_q, and with nothing ever
             # dequeueing in direct mode an ungated increment would
             # saturate the counter and stall the second segment.
-            (q_m1_go & q_grp_new & op_quant) + Mux(q_drain_go, 1, 0) -
-            Mux(res_q.enq.fire, 1, 0))
+            (q_m1_go & q_grp_new & op_quant) + Mux(q_drain_go, 1, 0)
+            + Mux(nr_ygo, 1, 0) - Mux(res_q.enq.fire, 1, 0))
         m.d.sync += add_iss.eq(add_iss + Mux(acc_go, 1, 0))
         m.d.sync += pend_cnt.eq(pend_cnt + Mux(acc_go, 1, 0) -
                                 Mux(acc_retire, 1, 0))
@@ -2965,9 +3829,18 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         # Write side: the elementwise packer or the single reduction
         # result beat, selected by the active datapath.
         #
-        rdc_val = Mux(op_max, acc, fold_v[2])
+        rdc_val = Mux(op_max, acc,
+                      Mux(op_sumsq_seg,
+                          # the assembled beat: the rows folded so far,
+                          # the last row's result at srow, zeros above
+                          Cat(*[Mux(Const(i, srow.width) < srow, seg_words[i],
+                                     Mux(Const(i, srow.width) == srow,
+                                         fold_v[2], Const(0, 32)))
+                                for i in range(bw)]),
+                          fold_v[2]))
         rdc_ready = op_max & (max_iss == n_l) & ~acc_busy \
-            | (op_sum | op_sumsq) & (fold_ret == 3)
+            | (op_sum | op_sumsq) & (fold_ret == 3) \
+            & (~op_sumsq_seg | seg_last)
 
         m.d.comb += [
             self.tmem_w.valid.eq(
@@ -3000,8 +3873,8 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                 m.d.sync += [
                     wdone.eq(wdone + 1),
                     bidx.eq(bidx + 1),
-                    wcnt.eq(Mux(flush_take, 1, 0)),
-                    beat_buf.eq(Mux(flush_take, res_q.deq.bits.val, 0)),
+                    wcnt.eq(Mux(flush_take, take_n, 0)),
+                    beat_buf.eq(Mux(flush_take, deq_val, 0)),
                 ]
             else:
                 m.d.sync += [
@@ -3024,9 +3897,7 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                     self.sink.ready.eq(1),
                     self.done.eq(self.sink.fire & bad),
                     self.status.eq(
-                        Mux(shape_bad, Status.BAD_SHAPE,
-                            Mux(align_bad, Status.BAD_ALIGN,
-                                Status.BAD_RANGE))),
+                        Mux(self.prevalidated, self.pre_status, bad_status)),
                 ]
                 # A rejected descriptor latches nothing: the previous
                 # command's terminal state (or the reset state) is
@@ -3041,7 +3912,11 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                         op_scale.eq(offer.op == VecOp.VEC_SCALE),
                         op_sum.eq(offer.op == VecOp.RDC_SUM),
                         op_max.eq(offer.op == VecOp.RDC_MAX),
-                        op_sumsq.eq(offer.op == VecOp.RDC_SUMSQ),
+                        op_sumsq.eq((offer.op == VecOp.RDC_SUMSQ)
+                                   | o_sumsq_seg),
+                        op_sumsq_seg.eq(o_sumsq_seg),
+                        op_norm_rows.eq(o_norm_rows),
+                        seg_l.eq(offer.rows),
                         op_exp2.eq(offer.op == VecOp.VEC_EXP2),
                         op_recip.eq(offer.op == VecOp.VEC_RECIP),
                         op_rsqrt.eq(offer.op == VecOp.VEC_RSQRT),
@@ -3082,6 +3957,7 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                         bscal_ok.eq(0),
                         oscalar.eq(0),
                         oscal_ok.eq(0),
+                        rscalars.eq(0),
                         rd_pend.eq(0),
                         rd_o.eq(0),
                         ord_cnt.eq(0),
@@ -3125,9 +4001,13 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                         sq_inflight.eq(0),
                         fold_iss.eq(0),
                         fold_ret.eq(0),
+                        srow.eq(0),
+                        seg_target.eq(offer.rows),
                         max_iss.eq(0),
                         acc_busy.eq(0),
                     ]
+                    if q_wide:
+                        m.d.sync += q_pipe1_valid.eq(0)
                     if pf:
                         # The previous command consumed its last beat
                         # from the window, so nothing is held; reset with
@@ -3143,6 +4023,9 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                             q_nt_cnt.eq(0),
                             q_ntgt.eq(0),
                             q_niss.eq(0),
+                            nr_iss.eq(0),
+                            nr_sidx.eq(0),
+                            nr_row.eq(0),
                         ]
                     m.d.sync += cls_valid.eq(0)
                     # Unary contexts: control state resets; the data

@@ -671,6 +671,7 @@ def run_unit(params,
         for desc in descs:
             yield sink.bits.op.eq(desc['op'])
             yield sink.bits.n.eq(desc['n'])
+            yield sink.bits.rows.eq(desc.get('rows', 0))
             yield sink.bits.a_base.eq(desc.get('a_base', A_BASE))
             yield sink.bits.b_base.eq(desc.get('b_base', B_BASE))
             yield sink.bits.o_base.eq(desc.get('o_base', O_BASE))

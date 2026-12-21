@@ -141,17 +141,19 @@ def test_wait_clears_event_for_next_waiter():
 def test_wait_clear_keeps_simultaneous_completion_set():
     """Pin both sides of the completion/WAIT collision boundary.
 
-    Delay 70 retires the first WAIT on the vector completion's set edge.
+    Delay 69 retires the first WAIT on the vector completion's set edge.
     Removing evt_set_now loses that set and deadlocks the second WAIT.
-    Delay 71 merges the two producers before the first WAIT, so its second
+    Delay 70 merges the two producers before the first WAIT, so its second
     WAIT must block under the event-level protocol. Recalibrate these two
     delays if the vector pipeline latency changes: the boundary was 100/101
     until the 2026-12-02 vector read prefetch, which completes this k=32
     VEC_MUL (the 64-bit beat) thirty cycles sooner -- 70/71 with the
-    prefetch alone, the streaming flush does not move it.
+    prefetch alone, the streaming flush does not move it -- and 70/71
+    until the 2026-12-03 wide elementwise fabric (vec_lanes 4, two lanes
+    at this two-word beat), which completes the op one cycle sooner.
     """
     finished = []
-    for delay in (70, 71):
+    for delay in (69, 70):
         dut = Core(PARAMS)
         got = []
         hung = []
@@ -203,7 +205,7 @@ def test_wait_clear_keeps_simultaneous_completion_set():
         else:
             assert 4 in got and 5 in got, (delay, got)
             finished.append(delay)
-    assert finished == [70], f'collision boundary changed: {finished}'
+    assert finished == [69], f'collision boundary changed: {finished}'
 
 
 def test_datapath_opcodes_report_status():
