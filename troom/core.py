@@ -26,17 +26,19 @@ from troom.types import (
     dma_desc_layout,
 )
 
-from troom.abi import PV_EARLY_WEIGHTS_FLAG, SG1_STRIPE_FLAG
+from troom.abi import (PV_EARLY_WEIGHTS_FLAG, SG1_STRIPE_FLAG,
+                       SG1_DUAL_FLAG, SG1_QUAD_FLAG, sg1_tile_offsets)
 from troom.dma import DMA
 from troom.epilogue import Epilogue
 from troom.quantize import ActLoader
+from troom.slr import SlrCrossing, SlrTile
 from troom.stream import StreamAxiReader, StreamGemv, StreamMultiPortReader
 from troom.tmem import TMEM
 from troom.vector import VectorUnit
 from troom.vbuild import VBuildUnit
 
 from roomsoc.interconnect.axi import AXIInterface
-from roomsoc.interconnect.axi.axi_full import AXIArbiter
+from roomsoc.interconnect.axi.axi_full import AXIArbiter, AXIInOrderArbiter
 from roomsoc.interconnect.stream import Decoupled, Queue
 
 
@@ -110,6 +112,13 @@ class Core(HasTRoomParams, Elaboratable):
     ``mem_base``/``mem_size`` bound every DRAM address the DMA issues
     (see ``troom.dma``); descriptors whose 2D extent leaves the window
     complete with ``BAD_RANGE`` without bus traffic.
+
+    With ``hbm_tiles`` every tile after the first validates the same
+    descriptor against its own regions and all enabled tiles issue
+    together or not at all. ``slr_split`` names the first tile placed in
+    another SLR than the shared logic (``troom.slr``): such an image
+    registers every path between those tiles and the rest. 0, the
+    default, is a single-SLR board and leaves the netlist as it was.
     """
 
     def __init__(self,
@@ -117,10 +126,11 @@ class Core(HasTRoomParams, Elaboratable):
                  *,
                  mem_base=0,
                  mem_size=None,
-                 read_topology=None):
+                 read_topology=None, dma_secondary_window=None):
         super().__init__(params)
         self.split_responses = read_topology is not None
 
+        self.dma_secondary_window = dma_secondary_window
         self.mem_base = mem_base
         self.mem_size = mem_size
 
@@ -131,16 +141,81 @@ class Core(HasTRoomParams, Elaboratable):
                                 addr_width=self.addr_width,
                                 id_width=self.id_width)
 
+        self.tiles = self.params.get('hbm_tiles', 1)
+        self.slr_split = self.params.get('slr_split', 0)
+        if not 0 <= self.slr_split < self.tiles:
+            raise ValueError('slr_split must leave tile 0 with the shared '
+                             'logic: 0 to hbm_tiles - 1')
+
+        # How the read side of the core's memory port is arbitrated
+        # (``core_arb``). 'lock' (AXIArbiter) keeps the port with a
+        # master until none of its reads is outstanding, which is right
+        # for any slave. 'in-order' (AXIInOrderArbiter) grants every
+        # burst round-robin and routes the responses in grant order: on
+        # a tiled image each tile's walker issues a train of one-beat
+        # payload requests, and under the lock the train holds the port
+        # for its whole length, so the tiles serialize at every command
+        # start. It needs the one ID every master of this port drives
+        # (the tensor DMA and the stream readers drive 0) and a slave
+        # that keeps it.
+        self.pl_arbiter = self.params.get('pl_arbiter', 'lock')
+        if self.pl_arbiter not in ('lock', 'in-order'):
+            raise ValueError(f"pl_arbiter {self.pl_arbiter!r} must be "
+                             f"'lock' or 'in-order'")
+        # The bursts the port may keep outstanding: the grant FIFO's depth.
+        # Four-tile replay peaked at 136 outstanding bursts.
+        self.grant_depth = 256
+        sliced = bool(self.slr_split)
+
+        if self.tiles != 1:
+            if (self.tiles not in (2, 4) or read_topology is None
+                    or not read_topology.striped or self.n_outputs != 5
+                    or self.data_width != 512 or self.act_banks != 2):
+                raise ValueError('tiled HBM needs five lanes, 512 bits and two ACT banks')
+            read_topology, *others = read_topology.hbm_tiles(self.tiles)
         self.stream = StreamGemv(self.params,
                                  mem_base=mem_base,
                                  mem_size=mem_size,
-                                 read_topology=read_topology)
+                                 read_topology=read_topology,
+                                 accept_slice=sliced)
+        self.peers = []
+        # The tiles in another SLR, by index, with what they cross through.
+        self.crossings = {}
+        if self.tiles != 1:
+            for index, other in enumerate(others, 1):
+                peer = StreamGemv(params,
+                                  mem_base=mem_base,
+                                  mem_size=mem_size,
+                                  read_topology=other,
+                                  accept_slice=sliced)
+                reader = StreamMultiPortReader(params, other)
+                self.peers.append((peer, reader))
+                if index >= self.slr_split and sliced:
+                    self.crossings[index] = SlrCrossing(
+                        params, peer, reader, index=index, leader=self.stream)
         if self.split_responses:
             self.sreader = StreamMultiPortReader(self.params, read_topology)
-            self.aux_buses = self.sreader.aux_buses
+            self.aux_buses = dict(self.sreader.aux_buses)
+            for index, (_, reader) in enumerate(self.peers, 1):
+                cross = self.crossings.get(index)
+                self.aux_buses.update(cross.aux_buses if cross
+                                      else reader.aux_buses)
         else:
             self.sreader = StreamAxiReader(self.params)
             self.aux_buses = {}
+
+        # The read bursts the core can keep outstanding on ``bus``, which
+        # the wrapper's recovery counter has to be able to count: with
+        # the grants in order no more than the grant FIFO holds (an entry
+        # per burst, from its AR to its last R); under the lock no more
+        # than the deepest master's own window, a stream reader's tag
+        # queue, which admits every request it may have at once.
+        readers = getattr(self.sreader, 'readers', (self.sreader,))
+        lock_window = max([self.dma_max_outstanding]
+                          + [reader.tag_depth for reader in readers])
+        self.read_burst_bound = (self.grant_depth
+                                 if self.pl_arbiter == 'in-order'
+                                 else lock_window)
 
         # Recovery stops new engine issue while already-issued DMA drains.
         self.halt = Signal()
@@ -210,13 +285,28 @@ class Core(HasTRoomParams, Elaboratable):
         dma = m.submodules.dma = DMA(self.params,
                                      dma_bus,
                                      mem_base=self.mem_base,
-                                     mem_size=self.mem_size)
-        m.submodules.stream = self.stream
-        m.submodules.sreader = self.sreader
-        core_arb = m.submodules.core_arb = AXIArbiter(
-            addr_width=self.addr_width,
-            data_width=self.data_width,
-            id_width=self.id_width)
+                                     mem_size=self.mem_size,
+                                    secondary_window=self.dma_secondary_window)
+        epi = Epilogue(self.params)
+        # Every tile of a multi-SLR image holds its own copy of the reset
+        # and is one hierarchy, the unit a floorplan places (``troom.slr``).
+        if self.slr_split:
+            m.submodules.tile0 = SlrTile(self.stream, self.sreader, epi,
+                                         domain='tile0')
+        else:
+            m.submodules.stream = self.stream
+            m.submodules.sreader = self.sreader
+            m.submodules.epi = epi
+        core_arbiter = dict(addr_width=self.addr_width,
+                            data_width=self.data_width,
+                            id_width=self.id_width,
+                            registered_response_steering=True)
+        if self.pl_arbiter == 'in-order':
+            core_arb = m.submodules.core_arb = AXIInOrderArbiter(
+                grant_depth=self.grant_depth, **core_arbiter)
+        else:
+            core_arb = m.submodules.core_arb = AXIArbiter(
+                max_reads=self.read_burst_bound, **core_arbiter)
         core_arb.add(dma_bus)
         core_arb.add(self.sreader.bus)
         m.d.comb += [
@@ -232,7 +322,113 @@ class Core(HasTRoomParams, Elaboratable):
             ]
         else:
             m.d.comb += self.sreader.rresp.connect(self.stream.mem_rresp)
-        epi = m.submodules.epi = Epilogue(self.params)
+        streams = [self.stream]
+        epis = [epi]
+        if self.peers:
+            dual_cmd = Signal()
+            quad_cmd = Signal()
+            tiled = dual_cmd | quad_cmd
+            split_rows = Signal(17)
+            payload1 = Signal(self.addr_width)
+            scale_offset = Signal(32)
+            enabled = [Const(1), tiled] + [quad_cmd] * (self.tiles - 2)
+            # All enabled tiles validate in lockstep. A single invalid
+            # descriptor must prevent every reader from issuing.
+            error = self.stream.local_error
+            for i, (peer, reader) in enumerate(self.peers, 1):
+                cross = self.crossings.get(i)
+                ep = cross.epi if cross else Epilogue(self.params)
+                streams.append(peer)
+                epis.append(ep)
+                error = Mux(enabled[i] & (peer.local_error != Status.OK),
+                            peer.local_error, error)
+                # What joins the tile's stream, reader and epilogue. A
+                # tile in a multi-SLR image connects it inside its own
+                # hierarchy (``SlrTile``), so that no net of the tile's
+                # own leaves it.
+                wiring = [
+                    peer.mem_rreq.connect(reader.rreq),
+                    reader.presp.connect(peer.mem_rresp),
+                    reader.mresp.connect(peer.mem_sresp),
+                    reader.pair_en.eq(peer.pair_ok),
+                    reader.triple_en.eq(peer.triple_ok),
+                    peer.segs.connect(ep.sink),
+                    ep.start.eq(peer.start_ok),
+                ]
+                if self.mm_starvation_counters:
+                    wiring += [
+                        peer.dma_beat.eq(self.stream.dma_beat),
+                        peer.payload_request.eq(reader.payload_request),
+                        peer.scale_request.eq(reader.scale_request),
+                    ]
+                if not self.slr_split:
+                    m.d.comb += wiring
+                if cross is None:
+                    if self.slr_split:
+                        setattr(m.submodules, f'tile{i}',
+                                SlrTile(peer, reader, ep, domain=f'tile{i}',
+                                        wiring=wiring))
+                    else:
+                        setattr(m.submodules, f'stream{i}', peer)
+                        setattr(m.submodules, f'sreader{i}', reader)
+                        setattr(m.submodules, f'epi{i}', ep)
+                    core_arb.add(reader.bus)
+                    m.d.comb += [
+                        peer.act_wr.valid.eq(self.stream.act_wr.valid),
+                        peer.act_wr.bits.eq(self.stream.act_wr.bits),
+                        peer.mirror_commit.eq(self.stream.actram.commit),
+                        peer.act_fill_busy.eq(self.stream.act_fill_busy),
+                    ]
+                else:
+                    # Across the SLR boundary everything but the offer's
+                    # valid goes through the crossing's registers.
+                    setattr(m.submodules, f'tile{i}',
+                            SlrTile(peer, reader, ep, domain=f'tile{i}',
+                                    wiring=wiring))
+                    setattr(m.submodules, f'crossing{i}', cross)
+                    core_arb.add(cross.scale_bus)
+                    m.d.comb += [
+                        peer.sink.bits.fmt.eq(cross.offer.fmt),
+                        peer.sink.bits.k.eq(cross.offer.k),
+                        peer.sink.bits.rows.eq(cross.offer.rows),
+                        peer.sink.bits.p_base.eq(cross.offer.p_base),
+                        peer.sink.bits.m_base.eq(cross.offer.m_base),
+                        ep.rows.eq(cross.offer.rows),
+                        ep.r_base.eq(cross.r_base),
+                    ]
+            if self.slr_split:
+                # The verdict on an offer is every tile's check, and the
+                # tiles are in two SLRs: the core registers it once all
+                # enabled tiles are in CHK and holds it until they fire,
+                # and every stream takes it through a register of its
+                # own (``StreamGemv.accept_slice``). The tiles then fire
+                # together a few cycles later than in one SLR, on the
+                # same verdict.
+                verdict = Signal()
+                error_r = Signal(Status)
+                # Every enabled tile is in CHK (a disabled one never
+                # leaves IDLE).
+                checking = Const(1)
+                for enable, s in zip(enabled, streams):
+                    checking = checking & (~enable | s.checking)
+                firing = Cat(s.sink.fire for s in streams).any()
+                m.d.sync += [
+                    verdict.eq(checking & ~firing),
+                    error_r.eq(error),
+                ]
+                for stream in streams:
+                    m.d.comb += [
+                        stream.peer_error.eq(error_r),
+                        stream.verdict.eq(verdict),
+                    ]
+            else:
+                for stream in streams:
+                    m.d.comb += stream.peer_error.eq(error)
+        # Abort withdraws valid permanently until recovery. Cancel only
+        # unchecked offers. Accepted streams must drain their readers.
+        for stream in streams:
+            m.d.comb += stream.cancel_offer.eq(self.halt)
+
         actload = m.submodules.actload = ActLoader(self.params)
         vector = m.submodules.vector = VectorUnit(self.params)
         vbuild = m.submodules.vbuild = VBuildUnit(self.params)
@@ -309,6 +505,9 @@ class Core(HasTRoomParams, Elaboratable):
         wreqs = [dma.tmem_w, epi.tmem_w, vector.tmem_w, vbuild.tmem_w]
 
         n_r = len(rreqs)
+        # A tile in another SLR writes TMEM through its crossing's queue.
+        wreqs.extend(self.crossings[i].tmem_w if i in self.crossings else ep.tmem_w
+                     for i, ep in enumerate(epis[1:], 1))
         n_w = len(wreqs)
 
         def rot(rr, q, n):
@@ -352,9 +551,9 @@ class Core(HasTRoomParams, Elaboratable):
             w_addr = Array([w.bits.addr for w in wreqs])
             w_data = Array([w.bits.data for w in wreqs])
 
-            w_rr = Signal(2, name='w_rr')
+            w_rr = Signal(range(n_w), name='w_rr')
             w_found = Signal()
-            w_sel = Signal(2)
+            w_sel = Signal(range(n_w))
             for q in reversed(range(n_w)):
                 idx = rot(w_rr, q, n_w)
                 with m.If(w_valid[idx]):
@@ -393,9 +592,9 @@ class Core(HasTRoomParams, Elaboratable):
                 w_addr = Array([w.bits.addr for w in wreqs])
                 w_data = Array([w.bits.data for w in wreqs])
 
-                w_rr = Signal(2, name=f'w_rr_{tag}')
+                w_rr = Signal(range(n_w), name=f'w_rr_{tag}')
                 w_found = Signal(name=f'w_found_{tag}')
-                w_sel = Signal(2, name=f'w_sel_{tag}')
+                w_sel = Signal(range(n_w), name=f'w_sel_{tag}')
                 for q in reversed(range(n_w)):
                     idx = rot(w_rr, q, n_w)
                     with m.If(w_valid[idx]):
@@ -543,8 +742,23 @@ class Core(HasTRoomParams, Elaboratable):
                    (self.beat_bytes - 1)) >> self.lg_beat << self.lg_beat))
         r_ok = (cur_r_base[:self.lg_beat] == 0) \
             & (r_end <= self.tmem_bytes)
+        # A tiled payload cannot be read as a single linear weight buffer.
+        tile_mode_bad = Signal()
+        r_ok = r_ok & ~tile_mode_bad
 
         #
+        if self.peers:
+            bank = self.stream.read_topology.payload_regions[1]
+            # Validate before narrowing any offset to a descriptor field.
+            last_row = Mux(quad_cmd, 3 * split_rows, split_rows)
+            last_scale = cur_dma.dram_stride + Mux(
+                quad_cmd, 3 * scale_offset, scale_offset)
+            split_ok = ((cur_fmt == Format.Q8_0) & (split_rows > 0)
+                        & (last_row < cur_rows) & ~last_scale[self.addr_width:].any()
+                        & (cur_dma.dram_addr >= bank.start)
+                        & (cur_dma.dram_addr < bank.end)
+                        & (payload1 >= bank.start) & (payload1 < bank.end))
+            r_ok = r_ok & (~tiled | split_ok)
         # Engine result plumbing. Each engine completes its commands in
         # acceptance order; a done pulse pairs the engine's status with
         # the event of its oldest uncompleted accept and sets that
@@ -575,15 +789,56 @@ class Core(HasTRoomParams, Elaboratable):
             setattr(m.submodules, name, q)
 
         sm_bus_err = Signal()
+        bus_error = self.sreader.err
+        stream_active = self.stream.active
+        epi_active = epi.active
+        offer_ok = epi.ready
+        finished = epi.done
+        if self.peers:
+            # A tile's signal as the core reads it: through the registers
+            # of its crossing for a tile in another SLR, its status
+            # registered and its done held until its TMEM writes land.
+            def tile_status(index, part, name, crossing_name=None):
+                cross = self.crossings.get(index)
+                if cross is not None:
+                    return getattr(cross, crossing_name or name)
+                return getattr(part, name)
+
+            # Commands retire once, even when the faster tile finishes
+            # before the other begins its last burst. Keep the mask across
+            # FETCH, which can already be decoding the following command.
+            pending = Signal(self.tiles)
+            remaining = pending & ~Cat(
+                tile_status(i, ep, 'done') for i, ep in enumerate(epis))
+            with m.If(self.stream.start_ok):
+                m.d.sync += pending.eq(Cat(enabled))
+            with m.Else():
+                m.d.sync += pending.eq(remaining)
+            finished = pending.any() & ~remaining.any()
+            for i, (_, reader) in enumerate(self.peers, 1):
+                bus_error = bus_error | (pending[i] & reader.err)
+            stream_active = Cat(
+                tile_status(i, s, 'active')
+                for i, s in enumerate(streams)).any()
+            epi_active = Cat(
+                tile_status(i, ep, 'active', 'epi_active')
+                for i, ep in enumerate(epis)).any()
+            # Hold the offer through CHK unless halt withdraws it.
+            offering = Signal()
+            offer_ok = offering | (~stream_active & ~pending.any()
+                                   & Cat(tile_status(i, ep, 'ready')
+                                         for i, ep in enumerate(epis)).all())
+            with m.If(self.stream.sink.valid):
+                m.d.sync += offering.eq(~self.stream.sink.fire)
         with m.If(self.stream.sink.fire & self.stream.start_ok):
             m.d.sync += sm_bus_err.eq(0)
-        with m.Elif(self.sreader.err):
+        with m.Elif(bus_error):
             m.d.sync += sm_bus_err.eq(1)
         sm_bad = self.stream.done & (self.stream.status != Status.OK)
         sm_status = Mux(
             sm_bad, self.stream.status,
-            Mux(sm_bus_err | self.sreader.err, Status.DMA_ERROR, epi.status))
-        sm_done = sm_bad | epi.done
+            Mux(sm_bus_err | bus_error, Status.DMA_ERROR, epi.status))
+        sm_done = sm_bad | finished
 
         m.d.comb += [
             dma_evt_q.enq.valid.eq(dma.sink.fire),
@@ -746,6 +1001,29 @@ class Core(HasTRoomParams, Elaboratable):
                     m.d.comb += cmd_q.deq.ready.eq(count != n)
                     with m.If(cmd_q.deq.fire):
                         deq = cmd_q.deq.bits
+                        mode = deq.w_stride[10:]
+                        dual = mode == (SG1_DUAL_FLAG >> 10)
+                        quad = mode == (SG1_QUAD_FLAG >> 10)
+                        wants_tiles = (deq.w_stride & (SG1_DUAL_FLAG | SG1_QUAD_FLAG)).any()
+                        supported = ((dual & Const(self.tiles >= 2))
+                                     | (quad & Const(self.tiles == 4)))
+                        m.d.sync += tile_mode_bad.eq(wants_tiles & ~supported)
+                        if self.peers:
+                            rows, scale = sg1_tile_offsets(deq.w_stride[:10], deq.k)
+                            if self.tiles == 4:
+                                m.d.sync += quad_cmd.eq(quad)
+                            m.d.sync += [
+                                dual_cmd.eq(dual),
+                                split_rows.eq(rows),
+                                payload1.eq(deq.w_base),
+                                scale_offset.eq(scale),
+                            ]
+                            # The tiles across the SLR boundary take their
+                            # part of the command from registers, loaded
+                            # now alongside the core's own fields.
+                            for cross in self.crossings.values():
+                                m.d.sync += cross.load(
+                                    deq, quad=quad, tiles=self.tiles)
                         # The fields EXEC presents to the vector unit,
                         # at the widths they are latched in.
                         vec_decoded = vector.decode_descriptor(
@@ -977,7 +1255,7 @@ class Core(HasTRoomParams, Elaboratable):
         m.d.comb += [
             self.stream.sink.valid.eq(
                 fsm.ongoing('EXEC') & ~self.halt & is_smatmul
-                & r_ok & epi.ready & (~act_fill_busy | cur_early_weights)),
+                & r_ok & offer_ok & (~act_fill_busy | cur_early_weights)),
             self.stream.sink.bits.early_weights.eq(cur_early_weights),
             self.stream.sink.bits.fmt.eq(cur_fmt),
             self.stream.sink.bits.k.eq(cur_k),
@@ -990,17 +1268,42 @@ class Core(HasTRoomParams, Elaboratable):
         for name in DMA_DESC_FIELDS:
             m.d.comb += getattr(dma.sink.bits, name).eq(getattr(cur_dma, name))
 
+        if self.peers:
+            first = self.stream.sink
+            m.d.comb += [
+                first.bits.rows.eq(Mux(tiled, split_rows, cur_rows)),
+                epi.rows.eq(first.bits.rows),
+            ]
+            for i, (peer, ep) in enumerate(zip(streams[1:], epis[1:]), 1):
+                # Across the SLR boundary the bits are the crossing's
+                # registers, loaded at FETCH; only the valid crosses as
+                # presented, into a register of the stream's own.
+                if i in self.crossings:
+                    m.d.comb += peer.sink.valid.eq(first.valid & enabled[i])
+                    continue
+                base_row = i * split_rows
+                more = enabled[i + 1] if i + 1 < self.tiles else Const(0)
+                m.d.comb += [
+                    peer.sink.valid.eq(first.valid & enabled[i]),
+                    peer.sink.bits.fmt.eq(cur_fmt),
+                    peer.sink.bits.k.eq(cur_k),
+                    peer.sink.bits.rows.eq(Mux(more, split_rows, cur_rows - base_row)),
+                    peer.sink.bits.p_base.eq(payload1),
+                    peer.sink.bits.m_base.eq(cur_dma.dram_stride + i * scale_offset),
+                    ep.rows.eq(peer.sink.bits.rows),
+                    ep.r_base.eq(cur_r_base + (base_row << 2)),
+                ]
         # Recovery quiescence must cover the reader: the stream unit
         # only reports done after its reader responses landed and its
         # queues flushed, so ~active implies no stream reads are in
         # flight on the public master.
-        m.d.comb += self.memory_idle.eq(~dma.active & ~self.stream.active)
+        m.d.comb += self.memory_idle.eq(~dma.active & ~stream_active)
         m.d.comb += self.busy.eq(
             fsm.ongoing('EXEC') | (count != 0)
             | (fsm.ongoing('FETCH') & cmd_q.deq.valid)
-            | dma.active | epi.active
+            | dma.active | epi_active
             | actload.active | vector.active | vbuild.active
-            | self.stream.active)
+            | stream_active)
 
         if self.mm_starvation_counters:
             m.d.comb += [
@@ -1044,4 +1347,10 @@ class Core(HasTRoomParams, Elaboratable):
             self.vb_zero_blocks.eq(vbuild.zero_blocks),
         ]
 
+        if self.peers:
+            m.d.comb += self.useful_macs.eq(
+                sum(tile_status(i, s, 'useful_macs') for i, s in enumerate(streams)))
+            for field in ('records', 'cast_ops', 'mul_ops', 'add_ops'):
+                m.d.comb += getattr(self, 'epi_' + field).eq(
+                    sum(tile_status(i, ep, field) for i, ep in enumerate(epis)))
         return m

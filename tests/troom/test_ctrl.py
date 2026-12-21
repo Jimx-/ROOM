@@ -57,6 +57,7 @@ from troom.abi import (
     REG_COMPLETED_COUNT,
     REG_CONTROL,
     REG_CYCLES,
+    REG_EPI_ADD_OPS,
     REG_EPI_CAST_OPS,
     REG_ERROR_CODE,
     REG_ERROR_INDEX,
@@ -66,6 +67,7 @@ from troom.abi import (
     REG_MEM_BASE,
     REG_MEM_SIZE,
     REG_PARAM_BASE,
+    REG_PARAM_PAD,
     REG_STATUS,
     REG_SUBMIT_ID,
     REG_TMEM_BYTES,
@@ -104,14 +106,16 @@ MEM_SIZE = 0x010000
 class CtrlTop(Elaboratable):
     """Controller behind the AXI-Lite-to-Wishbone adapter."""
 
-    def __init__(self, params, **kwargs):
+    def __init__(self, params, *, base_addr=0, **kwargs):
+        self.base_addr = base_addr
         self.dut = TroomController(params, **kwargs)
         self.axil = AXILiteInterface(data_width=32, addr_width=32)
 
     def elaborate(self, platform):
         m = Module()
         m.submodules.dut = self.dut
-        m.submodules.adapt = TroomAXILiteBridge(self.axil, self.dut)
+        m.submodules.adapt = TroomAXILiteBridge(
+            self.axil, self.dut, base_addr=self.base_addr)
         return m
 
 
@@ -275,6 +279,29 @@ def test_staging_readback_and_64bit_max_cycles():
             yield
         second = (yield from cread(axil, REG_CYCLES))
         assert second > first
+
+    run_ctrl(top, proc)
+
+
+def test_parameter_page_block_read():
+    base = 0xff000000
+    top = CtrlTop(PARAMS, base_addr=base, mem_base=MEM_BASE, mem_size=MEM_SIZE)
+
+    def proc():
+        axil = top.axil
+        page = MEM_BASE + 0x800
+        yield from cwrite(axil, base + REG_PARAM_BASE, page)
+        for offset, expected in (
+            (REG_EPI_ADD_OPS, 0),
+            (REG_EPI_ADD_OPS + 4, 0),
+            (REG_PARAM_BASE, page),
+            (REG_PARAM_PAD, 0),
+        ):
+            assert (yield from axil.read(base + offset)) == (expected, 0)
+        assert (yield from axil.write(base + REG_PARAM_PAD, 1)) == 2
+        assert (yield from axil.read(base + REG_PARAM_PAD)) == (0, 0)
+        assert (yield from axil.read(base + REG_PARAM_BASE)) == (page, 0)
+        assert (yield from axil.read(base + 0x50)) == (0, 2)
 
     run_ctrl(top, proc)
 

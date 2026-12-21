@@ -72,6 +72,7 @@ class TroomWrapper(HasTRoomParams, Elaboratable):
                  mem_size=None,
                  mmio_base=0,
                  read_topology=None,
+                 dma_secondary_window=None,
                  reset_cycles=8,
                  name=None):
         HasTRoomParams.__init__(self, params)
@@ -92,15 +93,24 @@ class TroomWrapper(HasTRoomParams, Elaboratable):
         # Command interface components. The memory window bounds both
         # the controller's buffer checks and every tensor DMA issue.
         sg1_striped = read_topology is not None and read_topology.striped
+        sg1_hbm = sg1_striped and any(
+            port.address_map is not None for port in read_topology.ports)
         self.ctrl = TroomController(params,
                                     mem_base=mem_base,
                                     mem_size=mem_size,
-                                    sg1_striped=sg1_striped)
+                                    sg1_striped=sg1_striped,
+                                    sg1_hbm=sg1_hbm)
         self.fetcher = CommandFetcher(params)
         self.core = Core(params,
                          mem_base=mem_base,
                          mem_size=mem_size,
-                         read_topology=read_topology)
+                         read_topology=read_topology,
+                         dma_secondary_window=dma_secondary_window)
+        if self.core.slr_split and reset_cycles < 2:
+            # The tiles of a multi-SLR image release their copy of the
+            # reset a cycle after the rest of the core (``troom.slr``):
+            # the core must hold the reset for both.
+            raise ValueError('tiles across an SLR need reset_cycles of at least two')
         self.aux_buses = self.core.aux_buses
         self.writer = CompletionWriter(params)
 
@@ -124,10 +134,20 @@ class TroomWrapper(HasTRoomParams, Elaboratable):
                                                      base_addr=self.mmio_base)
 
         # One memory master: fetch reads, tensor DMA, completion
-        # writes arbitrated onto the public port.
-        arb = m.submodules.arb = AXIArbiter(addr_width=self.addr_width,
-                                            data_width=self.data_width,
-                                            id_width=self.id_width)
+        # writes arbitrated onto the public port. Responses follow the
+        # registered grant (AXIArbiter): with the early grant on the R
+        # channel the stream reader's request logic sat in the timing
+        # cone of the fetcher's data FIFO, a path no response can take.
+        rd_bound = max(2 * self.dma_max_outstanding,
+                       self.core.read_burst_bound)
+        wr_bound = 2 * self.dma_max_outstanding
+        arb = m.submodules.arb = AXIArbiter(
+            max_reads=rd_bound,
+            max_writes=wr_bound,
+            addr_width=self.addr_width,
+            data_width=self.data_width,
+            id_width=self.id_width,
+            registered_response_steering=True)
         arb.add(fetcher.bus)
         arb.add(self.core.bus)
         arb.add(writer.bus)
@@ -153,8 +173,16 @@ class TroomWrapper(HasTRoomParams, Elaboratable):
         # recovery reset is applied only once both counters are
         # empty, so a transaction is never discarded mid-flight.
         #
-        rd_out = Signal(range(2 * self.dma_max_outstanding + 1))
-        wr_out = Signal(range(2 * self.dma_max_outstanding + 1))
+        # A counter has to reach the port's true maximum: one that wraps
+        # reads a port full of reads as quiet, and the reset would then
+        # discard them in flight. The wrapper's lock serves one master's
+        # reads at a time, so the maximum is the larger of the fetcher's
+        # window and the core's (``Core.read_burst_bound``: the grant
+        # FIFO's depth when the core's reads are granted in order, a
+        # stream reader's tag queue under the core's lock, 2,084 bursts
+        # on the V80 profile, against the 31 this counter used to count).
+        rd_out = Signal(range(rd_bound + 1))
+        wr_out = Signal(range(wr_bound + 1))
         ar_fire = self.bus.ar.valid & self.bus.ar.ready
         r_last = self.bus.r.valid & self.bus.r.ready & self.bus.r.bits.last
         aw_fire = self.bus.aw.valid & self.bus.aw.ready

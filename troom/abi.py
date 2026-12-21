@@ -124,6 +124,7 @@ REG_EPI_ADD_OPS = 0x120  # r64  snapshot: epilogue add issues
 # disables indirection for the launch (markers then fault DECODE_ERROR
 # through the field-width check). Staged and captured like CMD_BASE_LO.
 REG_PARAM_BASE = 0x128  # rw   parameter-page device address
+REG_PARAM_PAD = 0x12c  # r    zero padding for the 16-byte register block
 
 # D1 VBUILD phase-counter window (2026-11-12,
 # plans/2026-11-09-troom-qwen3-hill-climb.md): one snapshot register
@@ -387,6 +388,15 @@ CAPS_VEC_QUANT_ACT = 23
 # product image. Format-0 still assigns a whole word to vec_op (now 5 bits).
 CAPS_VEC_MUL_QUANT_ACT = 24
 
+# V80 HBM adoption (2026-12-08,
+# plans/2026-12-07-troom-v80-hbm-adoption.md): the secondary pool of a
+# striped image (CAPS_SG1_STRIPED) is HBM. The descriptor and the 32-bit
+# windows are unchanged; what changes is where the host puts the bytes:
+# the secondary payload is striped across the image's HBM ports at the
+# port interleave, each port holding its share as one linear range.
+# The PCIe backend scatters on this bit. The last free CAPS bit.
+CAPS_SG1_HBM = 31
+
 
 class WrapperError(IntEnum):
     """Wrapper-level error codes reported through ``ERROR_CODE``.
@@ -423,6 +433,47 @@ CMD_FORMAT_0 = 0
 
 # Striped SG1 weight placement uses w_stride bit 31 and a 32-beat period.
 SG1_STRIPE_FLAG = 0x80000000
+
+# H2 supports dual commands. H4 supports both dual and quad commands.
+# The low ten bits count 80-row blocks per tile except for the final
+# active tile, which takes the remaining rows.
+SG1_DUAL_FLAG = 1 << 29
+SG1_DUAL_ROWS = 80
+SG1_QUAD_FLAG = 1 << 28
+
+
+def sg1_tile_offsets(blocks, k):
+    """Return the row count and Q8_0 scale byte count per full tile."""
+    return blocks * SG1_DUAL_ROWS, blocks * k * (SG1_DUAL_ROWS // 16)
+
+
+def sg1_quad_stride(rows, k):
+    """First three tiles each get the encoded number of 80-row blocks.
+
+    Tile 0 uses dram_addr. Tiles 1..3 share w_base in separate HBM
+    groups. The last tile takes the remainder, including partial groups.
+    """
+    if k <= 0 or k % 32 or not 0 < rows < 65536 or rows * k % 64:
+        raise ValueError('invalid Q8_0 extent')
+    step = 2 if k % 64 else 1
+    unit = SG1_DUAL_ROWS * step
+    groups = min((rows - 1) // (3 * unit), max(1, (rows + 2 * unit) // (4 * unit)))
+    if not groups:
+        raise ValueError('use fewer tiles for short projections')
+    return SG1_QUAD_FLAG | (groups * step)
+
+
+
+def sg1_dual_stride(rows, k):
+    """Choose the aligned split nearest the midpoint for Q8_0."""
+    if k <= 0 or k % 32 or not 0 < rows < 65536 or rows * k % 64:
+        raise ValueError('invalid Q8_0 extent')
+    step = 2 if k % 64 else 1
+    blocks = max(1, (rows + SG1_DUAL_ROWS * step) //
+                 (2 * SG1_DUAL_ROWS * step)) * step
+    if blocks * SG1_DUAL_ROWS >= rows:
+        raise ValueError('use one tile for short projections')
+    return SG1_DUAL_FLAG | blocks
 SG1_STRIPE_BEATS = 32
 SG1_DEFAULT_PL_BEATS = 16
 SG1_BEAT_BYTES = 64

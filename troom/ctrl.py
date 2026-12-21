@@ -71,6 +71,7 @@ from troom.abi import (
     CAPS_VB_COUNTERS,
     CAPS_MM_STARVATION,
     CAPS_SG1_STRIPED,
+    CAPS_SG1_HBM,
     CAPS_VEC_NORM_QUANT_ACT,
     MM_STARVATION_COUNTERS,
     REG_MM_STARVATION,
@@ -128,6 +129,7 @@ from troom.abi import (
     REG_EPI_RECORDS,
     REG_EPI_STALLS,
     REG_PARAM_BASE,
+    REG_PARAM_PAD,
     REG_RUN_CYCLES,
     REG_STATUS,
     REG_SUBMIT_ID,
@@ -184,6 +186,7 @@ class TroomController(HasTRoomParams, Peripheral, Elaboratable):
                  mem_base=0,
                  mem_size=None,
                  sg1_striped=False,
+                 sg1_hbm=False,
                  name=None):
         HasTRoomParams.__init__(self, params)
         Peripheral.__init__(self, name=name)
@@ -197,6 +200,7 @@ class TroomController(HasTRoomParams, Peripheral, Elaboratable):
                 f'memory window [{mem_base:#x}, {mem_base + mem_size:#x}) '
                 f'exceeds the {self.addr_width}-bit address space')
         self.sg1_striped = sg1_striped
+        self.sg1_hbm = sg1_hbm
         self.mem_base = mem_base
         self.mem_size = mem_size
 
@@ -521,6 +525,7 @@ class TroomController(HasTRoomParams, Peripheral, Elaboratable):
                | (1 << CAPS_VB_COUNTERS)
                | (int(self.mm_starvation_counters) << CAPS_MM_STARVATION)
                | (int(self.sg1_striped) << CAPS_SG1_STRIPED)
+               | (int(self.sg1_hbm) << CAPS_SG1_HBM)
                # Bit 27 is reserved for the experimental PV prefetch image.
                | (1 << CAPS_VEC_QUANT_ACT)
                | (1 << CAPS_VEC_MUL_QUANT_ACT)
@@ -928,7 +933,15 @@ class TroomAXILiteBridge(Elaboratable):
                             b_resp.eq(2)
                         ]
                 with m.Elif(ar_pending):
-                    with m.If(read_ok):
+                    # A wider PCIe read can include the padding word.
+                    with m.If(ar_addr == self.base_addr + REG_PARAM_PAD):
+                        m.d.sync += [
+                            ar_pending.eq(0),
+                            r_valid.eq(1),
+                            r_resp.eq(0),
+                            r_data.eq(0)
+                        ]
+                    with m.Elif(read_ok):
                         m.next = 'READ'
                     with m.Else():
                         m.d.sync += [

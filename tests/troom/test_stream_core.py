@@ -10,6 +10,7 @@ from amaranth.sim import Passive, Simulator
 import pytest
 import random
 
+from troom.abi import SG1_DUAL_FLAG, SG1_QUAD_FLAG
 from troom.consts import Format, Opcode, Status
 from troom.core import Core
 from troom.types import HasTRoomParams
@@ -111,6 +112,7 @@ class Harness(Elaboratable):
 
 
 def send_cmd(cmd, opcode, seq, evt=0, **fields):
+    fields.setdefault("w_stride", 0)
     yield cmd.bits.opcode.eq(int(opcode))
     yield cmd.bits.seq.eq(seq)
     yield cmd.bits.evt.eq(evt)
@@ -520,6 +522,10 @@ def test_stream_core_rejections():
               dram_stride=SGM_DRAM,
               r_base=2), Status.BAD_SHAPE),
     ]
+    for flag in (SG1_DUAL_FLAG, SG1_QUAD_FLAG):
+        cases.append((dict(fmt=int(Format.Q8_0), k=64, rows=2,
+                           dram_addr=SGP_DRAM, dram_stride=SGM_DRAM,
+                           r_base=R_BASE, w_stride=flag | 1), Status.BAD_SHAPE))
     seq = 29
     program = load_act_program(qlen, mlen)
     expect = {e['seq']: Status.OK for e in program}
