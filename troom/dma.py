@@ -62,6 +62,21 @@ def _checked_window(hp, mem_base, mem_size):
     return mem_base, mem_size
 
 
+def _checked_secondary_window(hp, window):
+    if window is not None:
+        start, end = window
+        _checked_window(hp, start, end - start)
+    return window
+
+
+def _dram_outside_windows(start, span, primary, secondary):
+    end = start + span
+    valid = (start >= primary[0]) & (end <= primary[1])
+    if secondary is not None:
+        valid |= (start >= secondary[0]) & (end <= secondary[1])
+    return ~valid
+
+
 class DmaCommand(HasTRoomParams, Record):
     """Engine-internal DMA command: a 2D descriptor tagged load or store."""
 
@@ -97,11 +112,12 @@ class TensorLoader(HasTRoomParams, Elaboratable):
     requested.
     """
 
-    def __init__(self, params, bus, *, mem_base=0, mem_size=None):
+    def __init__(self, params, bus, *, mem_base=0, mem_size=None, secondary_window=None):
         super().__init__(params)
 
         self.mem_base, self.mem_size = _checked_window(self, mem_base,
                                                        mem_size)
+        self.secondary_window = _checked_secondary_window(self, secondary_window)
 
         self.sink = Decoupled(DmaDescriptor, self.params)
         ports = _tmem_stream_ports(self)
@@ -144,8 +160,9 @@ class TensorLoader(HasTRoomParams, Elaboratable):
         extent_row_bytes = Signal(self.row_bytes_bits)
         dram_product = Signal(ext_bits)
         m.d.comb += dram_span.eq(dram_product + extent_row_bytes)
-        dram_oob = (dram_lo < self.mem_base) | (
-            (dram_lo + dram_span) > self.mem_base + self.mem_size)
+        dram_oob = _dram_outside_windows(
+            dram_lo, dram_span, (self.mem_base, self.mem_base + self.mem_size),
+            self.secondary_window)
 
         misaligned = ((self.sink.bits.row_bytes == 0) |
                       (self.sink.bits.rows == 0)
@@ -294,11 +311,12 @@ class TensorWriter(HasTRoomParams, Elaboratable):
     has been pushed, keeping W beats matched to descriptors in order.
     """
 
-    def __init__(self, params, bus, *, mem_base=0, mem_size=None):
+    def __init__(self, params, bus, *, mem_base=0, mem_size=None, secondary_window=None):
         super().__init__(params)
 
         self.mem_base, self.mem_size = _checked_window(self, mem_base,
                                                        mem_size)
+        self.secondary_window = _checked_secondary_window(self, secondary_window)
 
         self.sink = Decoupled(DmaDescriptor, self.params)
         ports = _tmem_stream_ports(self)
@@ -338,8 +356,9 @@ class TensorWriter(HasTRoomParams, Elaboratable):
         extent_row_bytes = Signal(self.row_bytes_bits)
         dram_product = Signal(ext_bits)
         m.d.comb += dram_span.eq(dram_product + extent_row_bytes)
-        dram_oob = (dram_lo < self.mem_base) | (
-            (dram_lo + dram_span) > self.mem_base + self.mem_size)
+        dram_oob = _dram_outside_windows(
+            dram_lo, dram_span, (self.mem_base, self.mem_base + self.mem_size),
+            self.secondary_window)
 
         misaligned = ((self.sink.bits.row_bytes == 0) |
                       (self.sink.bits.rows == 0)
@@ -498,11 +517,12 @@ class DMA(HasTRoomParams, Elaboratable):
     the plan's memory-delivery observability requires.
     """
 
-    def __init__(self, params, bus, *, mem_base=0, mem_size=None):
+    def __init__(self, params, bus, *, mem_base=0, mem_size=None, secondary_window=None):
         super().__init__(params)
 
         self.mem_base, self.mem_size = _checked_window(self, mem_base,
                                                        mem_size)
+        self.secondary_window = _checked_secondary_window(self, secondary_window)
 
         self.bus = bus
         self.sink = Decoupled(DmaCommand, self.params)
@@ -525,11 +545,13 @@ class DMA(HasTRoomParams, Elaboratable):
         loader = m.submodules.loader = TensorLoader(self.params,
                                                     self.bus,
                                                     mem_base=self.mem_base,
-                                                    mem_size=self.mem_size)
+                                                    mem_size=self.mem_size,
+                                                    secondary_window=self.secondary_window)
         writer = m.submodules.writer = TensorWriter(self.params,
                                                     self.bus,
                                                     mem_base=self.mem_base,
-                                                    mem_size=self.mem_size)
+                                                    mem_size=self.mem_size,
+                                                    secondary_window=self.secondary_window)
 
         load_q = m.submodules.load_q = Queue(self.dma_queue_depth,
                                              DmaDescriptor, self.params)

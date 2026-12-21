@@ -51,7 +51,8 @@ class Harness(Elaboratable):
                  r_resp=0,
                  b_resp=0,
                  mem_base=0,
-                 mem_size=None):
+                 mem_size=None,
+                 secondary_window=None):
         self.params = params
         hp = HasTRoomParams(params)
         self.hp = hp
@@ -60,7 +61,8 @@ class Harness(Elaboratable):
                                 addr_width=hp.addr_width,
                                 id_width=hp.id_width)
         self.tmem = TMEM(params)
-        self.dma = DMA(params, self.bus, mem_base=mem_base, mem_size=mem_size)
+        self.dma = DMA(params, self.bus, mem_base=mem_base, mem_size=mem_size,
+                       secondary_window=secondary_window)
 
         depth = len(image) // hp.beat_bytes
         init = [
@@ -590,6 +592,30 @@ def test_dram_window_rejects_out_of_range(store):
             pristine[:0x1fc0] + pristine[0x2000:]
     else:
         assert bytes(image) == pristine
+
+
+@pytest.mark.parametrize('store', [False, True])
+def test_secondary_dram_window(store):
+    image = fresh_image()
+    dut = Harness(PARAMS, image, mem_base=0x1000, mem_size=0x1000,
+                  secondary_window=(0x400, 0x800))
+
+    def proc():
+        for address, rows, stride, status in (
+            (0x3c0, 1, 64, Status.BAD_RANGE),
+            (0x7c0, 2, 64, Status.BAD_RANGE),
+            (0x7c0, 2, 0x840, Status.BAD_RANGE),
+            (0x7c0, 1, 64, Status.OK),
+            (0x1000, 1, 64, Status.OK),
+        ):
+            yield from send_desc(dut.dma.sink, store=store, dram_addr=address,
+                                 tmem_addr=0x40, row_bytes=64, rows=rows,
+                                 dram_stride=stride, tmem_stride=64)
+            assert (yield from wait_dma_done(dut)) == status
+        assert (yield dut.dma.dram_bytes) == 128
+        assert not (yield dut.ram.protocol_error)
+
+    run_harness(dut, image, proc)
 
 
 @pytest.mark.parametrize('store', [False, True])
