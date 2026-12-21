@@ -251,6 +251,27 @@ class HasTRoomParams:
         # quantization stages. Single-multiplier builds keep the
         # historical sequencer; the flag provides an exact A/B arm.
         self.vec_quant_pipe = params.get('vec_quant_pipe', True)
+        # TMEM read prefetch (2026-12-02 vector roofline): each operand
+        # window keeps one beat of its region in a holding register
+        # beside the beat being consumed, requested as soon as the
+        # holding register is free rather than once the window empties.
+        # Every consumer still reads the window's lowest word, so the
+        # change moves read requests earlier and nothing else. It serves
+        # the ops that stream A; the transcendental ops keep the schedule
+        # they had before it (vector.py: their issue arbitration's
+        # throughput is a phase that the read gaps settle). Adopted
+        # 2026-12-02 together with the streaming flush below (the
+        # standing image since 4112ccde...); clearing the flag is the
+        # exact A/B arm against the read schedule before the adoption.
+        self.vec_read_prefetch = params.get('vec_read_prefetch', True)
+        # Streaming result flush: the elementwise packer takes the next
+        # beat's first word in the cycle it commits the full beat, instead
+        # of idling that cycle (16 words per 17 cycles). The write reads
+        # the registered full beat, so the layout and every word are
+        # unchanged. It matters once the read prefetch keeps the issue
+        # side at one element per cycle (the prefetch alone reaches
+        # 17/16); gated to the same ops; clearing it is its own A/B arm.
+        self.vec_pack_stream = params.get('vec_pack_stream', True)
 
         if self.vec_result_q < 1:
             raise ValueError('vec_result_q must be at least 1')

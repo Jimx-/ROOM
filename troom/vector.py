@@ -171,7 +171,28 @@ points remain unchanged. Single-multiplier builds, or
 Regions are read as consecutive whole beats through per-region byte
 windows (any beat width works; ``data_width`` must be at least 32
 bits), one outstanding TMEM read at a time, alternating between the A
-and B windows. The output region must not overlap an input region the
+and B windows. By default a window asks for its next beat only once
+empty, so each refill exposes the read's round trip; with
+``vec_read_prefetch`` each window has a holding register beside it and
+asks as soon as that register is free, so the next beat is already
+waiting when the window's last word is consumed. The holding registers
+only move read requests earlier: the element paths still see the
+window's lowest word under the same ``ahave``/``bhave`` validity, the
+reads of a command are the same beats in region order, and a response
+of any latency simply leaves the window waiting as before. The
+transcendental ops keep the standing schedule: their contexts never
+wait on a read, and their issue arbitration (lowest context index
+first, in-order retire) has a throughput phase that the read gaps
+settle (the GLU runs 4.33 cycles per element with them and 4.79
+without, at 32 contexts over 4 + 4 groups), so only the ops that
+stream A take the prefetch -- the elementwise and reduction ops, the
+quantizer, and ``VEC_SMEXP``'s max fold. The beat
+packer commits each full result beat in one cycle; by default it takes
+no result word in that cycle, so a stream fed at one element per cycle
+packs 16 words per 17 cycles, and with ``vec_pack_stream`` the word it
+takes in the flush cycle is the next beat's first (the write reads the
+registered full buffer, so every committed beat is unchanged). The
+output region must not overlap an input region the
 operation reads -- A always, and B for the ops that read it (the
 binary elementwise ops and ``VEC_SCALE``'s scalar beat); reductions
 and the unary transcendentals never read B, so a B alias with their
@@ -590,13 +611,59 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         rd_b = Signal()
         rd_o = Signal()
 
+        # Read prefetch (``vec_read_prefetch``): one holding register
+        # per window for the region's next beat. A window asks for its
+        # next beat as soon as its holding register is free instead of
+        # once empty, and the response fills the window itself when the
+        # window is empty (a command's first beats) or the holding
+        # register otherwise. Every consumer still reads ``awin[:32]``
+        # under ``ahave >= 4``: when the window's last word is consumed
+        # the held beat becomes the window in the same cycle, with no
+        # element consumed from it, so no element path changes. A held
+        # beat implies a non-empty window (the two rules below keep that
+        # invariant), and at most one beat is in flight, one held and
+        # one in the window. When the last element of the region is
+        # consumed the last beat was the window's, so nothing is held
+        # or in flight -- the VEC_SMEXP cursor rewind and the next
+        # command's accept rest on that as before.
+        #
+        # The unary-context ops (``is_unary``) keep the standing
+        # schedule. Their contexts never wait on a read -- the operand
+        # read is a 24th of a context's occupancy -- but their issue
+        # slots go to the lowest context index while retire is in
+        # accept order, and the GLU's rate is a phase of that mismatch:
+        # closing the read gaps changes the accept burst from sixteen
+        # with a gap to thirty-two in lockstep and settles the pipeline
+        # on a slower phase (4.33 -> 4.79 cy/elem at 32 contexts, 4 + 4
+        # groups; results bit-identical). Outside those ops a window
+        # asks only once empty, so the response always lands in an
+        # empty window and nothing is ever held: that schedule, cycle
+        # for cycle. VEC_SMEXP's max fold streams A like a reduction
+        # and takes the prefetch; its exp pass keeps the standing one
+        # (the cursor rewind between them finds nothing held or in
+        # flight, as above). ``stream_op`` below names the served ops
+        # for both mechanisms.
+        pf = self.vec_read_prefetch
+        if pf or self.vec_pack_stream:
+            stream_op = ~is_unary | (op_smexp & sm_st_max)
+        if pf:
+            apre = Signal(self.data_width)
+            apre_ok = Signal()
+            bpre = Signal(self.data_width)
+            bpre_ok = Signal()
+
         # B is read only by the ops that use it (binary elementwise,
         # VEC_SCALE's scalar beat, and VEC_SILU_GLU's up row);
         # reductions and the unary transcendentals never request it.
         reads_b = binary_b | op_scale | op_silu_glu
-        a_need = (ahave == 0) & (abeat < ibeats)
-        b_need = reads_b & (bhave == 0) \
-            & (bbeat < Mux(op_scale, 1, ibeats))
+        if pf:
+            a_need = Mux(stream_op, ~apre_ok, ahave == 0) & (abeat < ibeats)
+            b_need = reads_b & Mux(stream_op, ~bpre_ok, bhave == 0) \
+                & (bbeat < Mux(op_scale, 1, ibeats))
+        else:
+            a_need = (ahave == 0) & (abeat < ibeats)
+            b_need = reads_b & (bhave == 0) \
+                & (bbeat < Mux(op_scale, 1, ibeats))
         o_need = op_q_norm & ~oscal_ok
         rd_to_o = o_need
         rd_to_b = ~rd_to_o & b_need & (~a_need | a_turn)
@@ -626,23 +693,53 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                     oscal_ok.eq(1)
                 ]
             with m.Elif(rd_b):
-                m.d.sync += [
-                    bwin.eq(self.tmem_rresp.bits.data),
-                    bhave.eq(bb),
-                    bbeat.eq(bbeat + 1)
-                ]
-                # The scalar stays put for the whole command.
+                if pf:
+                    with m.If(bhave == 0):
+                        m.d.sync += [
+                            bwin.eq(self.tmem_rresp.bits.data),
+                            bhave.eq(bb),
+                            bbeat.eq(bbeat + 1)
+                        ]
+                    with m.Else():
+                        m.d.sync += [
+                            bpre.eq(self.tmem_rresp.bits.data),
+                            bpre_ok.eq(1),
+                            bbeat.eq(bbeat + 1)
+                        ]
+                else:
+                    m.d.sync += [
+                        bwin.eq(self.tmem_rresp.bits.data),
+                        bhave.eq(bb),
+                        bbeat.eq(bbeat + 1)
+                    ]
+                # The scalar stays put for the whole command. VEC_SCALE
+                # reads one B beat, the command's first, which lands in
+                # an empty window whether or not the prefetch is built.
                 with m.If(op_scale):
                     m.d.sync += [
                         bscalar.eq(self.tmem_rresp.bits.data[:32]),
                         bscal_ok.eq(1)
                     ]
             with m.Else():
-                m.d.sync += [
-                    awin.eq(self.tmem_rresp.bits.data),
-                    ahave.eq(bb),
-                    abeat.eq(abeat + 1)
-                ]
+                if pf:
+                    with m.If(ahave == 0):
+                        m.d.sync += [
+                            awin.eq(self.tmem_rresp.bits.data),
+                            ahave.eq(bb),
+                            abeat.eq(abeat + 1)
+                        ]
+                    with m.Else():
+                        m.d.sync += [
+                            apre.eq(self.tmem_rresp.bits.data),
+                            apre_ok.eq(1),
+                            abeat.eq(abeat + 1)
+                        ]
+                else:
+                    m.d.sync += [
+                        awin.eq(self.tmem_rresp.bits.data),
+                        ahave.eq(bb),
+                        abeat.eq(abeat + 1)
+                    ]
 
         a_word = awin[:32]
         b_word = bwin[:32]
@@ -697,17 +794,45 @@ class VectorUnit(HasTRoomParams, Elaboratable):
             & (wcnt != 0)
         final_partial = (deq_count == Mux(op_quant, q_total, n_l)) \
             & (wcnt != 0)
-        take = in_elem & res_q.deq.valid & ~(flushing | quant_boundary)
-
-        with m.If(take):
-            m.d.sync += [
-                beat_buf.eq(
-                    beat_buf
-                    |
-                    (res_q.deq.bits.val << Mux(op_f16, 16 * wcnt, 32 * wcnt))),
-                wcnt.eq(wcnt + 1),
-                deq_count.eq(deq_count + 1),
-            ]
+        # Streaming flush (``vec_pack_stream``): the cycle that commits
+        # a full beat also takes the next result word as the following
+        # beat's first. The write reads the registered full buffer, so
+        # the committed beat is the same; a write held not-ready holds
+        # the take with it. Off, the flush cycle takes nothing. Like
+        # the read prefetch, it serves the ops that stream A and leaves
+        # the unary-context ops on the standing schedule (``stream_op``,
+        # the read side's predicate).
+        ps = self.vec_pack_stream
+        if ps:
+            flush_take = Signal()
+            m.d.comb += flush_take.eq(flushing & self.tmem_w.ready
+                                      & res_q.deq.valid & in_elem
+                                      & ~quant_boundary & stream_op)
+            take = in_elem & res_q.deq.valid & ~quant_boundary \
+                & (~flushing | (self.tmem_w.ready & stream_op))
+            with m.If(take):
+                m.d.sync += [
+                    beat_buf.eq(
+                        Mux(flush_take, res_q.deq.bits.val,
+                            beat_buf
+                            |
+                            (res_q.deq.bits.val << Mux(op_f16, 16 * wcnt,
+                                                       32 * wcnt)))),
+                    wcnt.eq(Mux(flush_take, 1, wcnt + 1)),
+                    deq_count.eq(deq_count + 1),
+                ]
+        else:
+            take = in_elem & res_q.deq.valid & ~(flushing | quant_boundary)
+            with m.If(take):
+                m.d.sync += [
+                    beat_buf.eq(
+                        beat_buf
+                        |
+                        (res_q.deq.bits.val << Mux(op_f16, 16 * wcnt,
+                                                   32 * wcnt))),
+                    wcnt.eq(wcnt + 1),
+                    deq_count.eq(deq_count + 1),
+                ]
 
         #
         # VEC_F16 narrow datapath (E1's native append). The frozen
@@ -1629,7 +1754,7 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                     # rewind is safe. An all-NaN (or empty-survivor)
                     # region folds the canonical NaN, the serial
                     # fmax fold's result over such regions.
-                    m.d.sync += [
+                    rewind = [
                         sm_m.eq(Mux(sm_any, sm_m, QNAN)),
                         abeat.eq(0),
                         ahave.eq(0),
@@ -1637,6 +1762,11 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                         consumed.eq(0),
                         issued.eq(0),
                     ]
+                    if pf:
+                        # The last beat was the window's, so nothing is
+                        # held either; cleared with the window.
+                        rewind.append(apre_ok.eq(0))
+                    m.d.sync += rewind
                     m.next = 'SEXP'
             with m.State('SEXP'):
                 m.d.comb += sm_st_exp.eq(1)
@@ -2750,20 +2880,59 @@ class VectorUnit(HasTRoomParams, Elaboratable):
             | q_next_go | q_scan_go
         if q_norm_chain:
             consume_a = consume_a | q_nt_go
-        with m.If(consume_a):
-            m.d.sync += [
-                awin.eq(awin >> 32),
-                ahave.eq(ahave - 4),
-                consumed.eq(consumed + 1),
-                self.elements.eq(self.elements + 1),
-            ]
+        if pf:
+            # The window's last word consumed with a beat held: the
+            # held beat becomes the window, full, in the same cycle
+            # (the held register frees, so the next request follows).
+            # A held beat beside an empty window cannot arise -- a
+            # response lands in the holding register only beside a
+            # non-empty window, and the rule above takes it at the
+            # window's last word -- but if one ever did, it refills
+            # the window here rather than stalling forever.
+            a_take = consume_a & (ahave == 4) & apre_ok
+            with m.If(a_take | ((ahave == 0) & apre_ok)):
+                m.d.sync += [
+                    awin.eq(apre),
+                    ahave.eq(bb),
+                    apre_ok.eq(0),
+                ]
+            with m.Elif(consume_a):
+                m.d.sync += [
+                    awin.eq(awin >> 32),
+                    ahave.eq(ahave - 4),
+                ]
+            with m.If(consume_a):
+                m.d.sync += [
+                    consumed.eq(consumed + 1),
+                    self.elements.eq(self.elements + 1),
+                ]
+        else:
+            with m.If(consume_a):
+                m.d.sync += [
+                    awin.eq(awin >> 32),
+                    ahave.eq(ahave - 4),
+                    consumed.eq(consumed + 1),
+                    self.elements.eq(self.elements + 1),
+                ]
         q_nb_go = elem_add_go | elem_mul_go | q_pgo
         if q_norm_chain:
             q_nb_go = q_nb_go | q_ny_go
         # The unary accept is a B consumer only for VEC_SILU_GLU (one
         # word per accept, in lockstep with the A window's shift).
-        with m.If((binary_b & q_nb_go) | (un_go & op_silu_glu)):
-            m.d.sync += [bwin.eq(bwin >> 32), bhave.eq(bhave - 4)]
+        b_consume = (binary_b & q_nb_go) | (un_go & op_silu_glu)
+        if pf:
+            b_take = b_consume & (bhave == 4) & bpre_ok
+            with m.If(b_take | ((bhave == 0) & bpre_ok)):
+                m.d.sync += [
+                    bwin.eq(bpre),
+                    bhave.eq(bb),
+                    bpre_ok.eq(0),
+                ]
+            with m.Elif(b_consume):
+                m.d.sync += [bwin.eq(bwin >> 32), bhave.eq(bhave - 4)]
+        else:
+            with m.If(b_consume):
+                m.d.sync += [bwin.eq(bwin >> 32), bhave.eq(bhave - 4)]
 
         m.d.sync += issued.eq(
             issued + Mux(elem_add_go | elem_mul_go | un_go
@@ -2824,12 +2993,23 @@ class VectorUnit(HasTRoomParams, Elaboratable):
         elem_w_fire = in_elem & ~sm_sum_we & self.tmem_w.fire
         elem_last_beat = elem_w_fire & (wdone + 1 == nbeats)
         with m.If(elem_w_fire):
-            m.d.sync += [
-                wdone.eq(wdone + 1),
-                bidx.eq(bidx + 1),
-                wcnt.eq(0),
-                beat_buf.eq(0),
-            ]
+            if ps:
+                # The beat committed is the registered full buffer; a
+                # word taken in this cycle is already the next beat's
+                # first (the packer's take above), so the clear keeps it.
+                m.d.sync += [
+                    wdone.eq(wdone + 1),
+                    bidx.eq(bidx + 1),
+                    wcnt.eq(Mux(flush_take, 1, 0)),
+                    beat_buf.eq(Mux(flush_take, res_q.deq.bits.val, 0)),
+                ]
+            else:
+                m.d.sync += [
+                    wdone.eq(wdone + 1),
+                    bidx.eq(bidx + 1),
+                    wcnt.eq(0),
+                    beat_buf.eq(0),
+                ]
         with m.If(self.tmem_w.fire):
             m.d.sync += self.write_beats.eq(self.write_beats + 1)
 
@@ -2948,6 +3128,11 @@ class VectorUnit(HasTRoomParams, Elaboratable):
                         max_iss.eq(0),
                         acc_busy.eq(0),
                     ]
+                    if pf:
+                        # The previous command consumed its last beat
+                        # from the window, so nothing is held; reset with
+                        # the windows.
+                        m.d.sync += [apre_ok.eq(0), bpre_ok.eq(0)]
                     for i in range(4):
                         m.d.sync += part[i].eq(0)
                         m.d.sync += sm_p[i].eq(0)
