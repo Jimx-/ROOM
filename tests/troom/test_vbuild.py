@@ -1195,6 +1195,22 @@ def k_win_images(prior, wide):
     return vbuild_sg1_k_stream(prior, lanes=5)
 
 
+def test_vbuild_k_window_overlaps_scale_product_with_reciprocal():
+    wide = True
+    slots, canon, zero = k_win_stream(random.Random(6300), wide, 2)
+    pay0, met0 = k_win_images([zero, zero], wide)
+    exp_pay, exp_met, _, _ = vbuild_sg1_k_window(
+        pay0, met0, canon, 0, lanes=5)
+
+    _, result, pay, meta = k_win_run(
+        k_win_params(wide), wide, slots[0] + slots[1], 2, 17, 0, pay0, met0, 2)
+
+    assert result['status'] == Status.OK
+    assert (pay, meta) == (exp_pay, exp_met)
+    # Two rows of four nonzero blocks, each with a 32-cycle scale phase.
+    assert result['counters']['scale'] == 2 * 4 * 32
+
+
 @pytest.mark.parametrize('wide', [False, True])
 @pytest.mark.parametrize('b', range(6))
 @pytest.mark.parametrize('live', [16, 11, 1, 0])

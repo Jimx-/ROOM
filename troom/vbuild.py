@@ -2351,7 +2351,9 @@ class VBuildUnit(HasTRoomParams, Elaboratable):
         #   2/3   seed: issue frec(a), capture y
         #   4/5   t = R(a*y)        6/7  t = R(2-t)      8/9   y = R(y*t)
         #   10..15  the second iteration
-        #   16/17 sc = R(a * 1/127); then d16 = fp16_RNE(sc)
+        # The seed and sc = R(a * 1/127) both depend only on a.
+        # Issue them together, then narrow sc while Newton iterates.
+        # Step 16 issues sc alone when the reciprocal is zero.
         # ------------------------------------------------------------------
         s_step = Signal(5)
         s_wait = Signal()
@@ -2364,7 +2366,11 @@ class VBuildUnit(HasTRoomParams, Elaboratable):
         d16 = Signal(16)
         nrm_pend = Signal()  # sc captured, awaiting the narrow
         nrm_iss = Signal()
+        sc_pending = Signal()
+        d16_ready = Signal()
+        reciprocal_ready = Signal()
         scale_done = Signal()
+        m.d.comb += scale_done.eq(d16_ready & reciprocal_ready)
 
         s_issue = Signal()
         m.d.comb += s_issue.eq(in_scale & ~s_wait & (s_step != 0)
@@ -2378,7 +2384,8 @@ class VBuildUnit(HasTRoomParams, Elaboratable):
         s_upd_go = Signal()
         m.d.comb += s_upd_go.eq(s_issue & ((s_step == 8) | (s_step == 14)))
         s_sc_go = Signal()
-        m.d.comb += s_sc_go.eq(s_issue & (s_step == 16))
+        m.d.comb += s_sc_go.eq(s_seed_go | (s_issue & (s_step == 16)))
+        newton_mul_result = fmul_s.out.valid & ~sc_pending
 
         # The classify reads the arriving widened amax directly.
         w_out = f16w.out
@@ -2402,10 +2409,14 @@ class VBuildUnit(HasTRoomParams, Elaboratable):
                         zero_blk.eq(1),
                         s_step.eq(1),
                         s_wait.eq(1),
-                        scale_done.eq(1),
+                        d16_ready.eq(1),
+                        reciprocal_ready.eq(1),
                     ]
                 with m.Elif(w_e >= 253):
-                    m.d.sync += [r_inv.eq(0), s_step.eq(16), s_wait.eq(0)]
+                    m.d.sync += [
+                        r_inv.eq(0), reciprocal_ready.eq(1),
+                        s_step.eq(16), s_wait.eq(0),
+                    ]
                 with m.Else():
                     m.d.sync += [s_step.eq(2), s_wait.eq(0)]
             with m.Elif((s_step == 3) & frec.out.valid):
@@ -2414,7 +2425,7 @@ class VBuildUnit(HasTRoomParams, Elaboratable):
                     s_step.eq(4),
                     s_wait.eq(0)
                 ]
-            with m.Elif(((s_step == 5) | (s_step == 11)) & fmul_s.out.valid):
+            with m.Elif(((s_step == 5) | (s_step == 11)) & newton_mul_result):
                 m.d.sync += [
                     q_t.eq(fmul_s.out.bits.data),
                     s_step.eq(s_step + 1),
@@ -2426,7 +2437,7 @@ class VBuildUnit(HasTRoomParams, Elaboratable):
                     s_step.eq(s_step + 1),
                     s_wait.eq(0)
                 ]
-            with m.Elif(((s_step == 9) | (s_step == 15)) & fmul_s.out.valid):
+            with m.Elif(((s_step == 9) | (s_step == 15)) & newton_mul_result):
                 m.d.sync += [
                     q_y.eq(fmul_s.out.bits.data),
                     s_step.eq(s_step + 1),
@@ -2434,14 +2445,22 @@ class VBuildUnit(HasTRoomParams, Elaboratable):
                 ]
                 # The last Newton product is the quantizer's r.
                 with m.If(s_step == 15):
-                    m.d.sync += r_inv.eq(fmul_s.out.bits.data)
-            with m.Elif((s_step == 17) & fmul_s.out.valid):
-                m.d.sync += [
-                    sc.eq(fmul_s.out.bits.data),
-                    s_wait.eq(0),
-                    nrm_pend.eq(1),
-                    nrm_iss.eq(0),
-                ]
+                    m.d.sync += [
+                        r_inv.eq(fmul_s.out.bits.data),
+                        reciprocal_ready.eq(1),
+                        s_wait.eq(1),
+                    ]
+        # The multiplier retires the scale product before any Newton
+        # product, because the scale product issues with the seed.
+        with m.If(s_sc_go):
+            m.d.sync += sc_pending.eq(1)
+        with m.If(sc_pending & fmul_s.out.valid):
+            m.d.sync += [
+                sc.eq(fmul_s.out.bits.data),
+                sc_pending.eq(0),
+                nrm_pend.eq(1),
+                nrm_iss.eq(0),
+            ]
         # An issue step advances to its capture step under the wait
         # flag; the capture blocks above clear it.
         with m.If(s_seed_go | s_it_go | s_sub_go | s_upd_go | s_sc_go):
@@ -2460,7 +2479,7 @@ class VBuildUnit(HasTRoomParams, Elaboratable):
             m.d.sync += [
                 d16.eq(f16n.out),
                 nrm_pend.eq(0),
-                scale_done.eq(1),
+                d16_ready.eq(1),
             ]
 
         # FP unit issue decode; the legacy contexts are mutually
@@ -3630,7 +3649,10 @@ class VBuildUnit(HasTRoomParams, Elaboratable):
             m.d.sync += [gi.eq(0), xmax16.eq(0), xnan.eq(0)]
 
         def start_scale():
-            m.d.sync += [s_step.eq(0), s_wait.eq(0), zero_blk.eq(0)]
+            m.d.sync += [
+                s_step.eq(0), s_wait.eq(0), zero_blk.eq(0),
+                d16_ready.eq(0), reciprocal_ready.eq(0),
+            ]
 
         rowclr = Signal()  # the finished row's assembly clears next cycle
 
@@ -3999,7 +4021,6 @@ class VBuildUnit(HasTRoomParams, Elaboratable):
                         wbyte.eq(wbyte + 2),
                         q_iss.eq(0),
                         q_land.eq(0),
-                        scale_done.eq(0),
                     ]
                     with m.If(zero_blk & ~xnan):
                         # Zero-amax early-out: a block whose live
