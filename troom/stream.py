@@ -95,7 +95,7 @@ the phase B rate accounting.
 
 from math import gcd
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from amaranth import *
 from amaranth.hdl.rec import Direction, Record
@@ -833,12 +833,42 @@ class UnitAssembler(Elaboratable):
 
 
 @dataclass(frozen=True)
+class StripeMap:
+    """Where a logical address of an N-way, S-byte interleave sits in its port.
+
+    Stripe ``i`` of the logical image lives in port ``i mod ports`` at
+    ``(i // ports) * S``: the stripe runs keep their order and the
+    port-index bits leave the offset, so each port holds one linear
+    range (openTPU's ``otpu_hbm_amap`` without the XOR fold: TROOM
+    binds a port to its pseudo-channel statically, so there is nothing
+    to decorrelate). A run clipped at a stripe boundary, as the walker
+    clips every burst, is linear in the port's address and keeps the
+    stripe's alignment, so it cannot cross a 4 KiB page. ``aperture``
+    bounds each port's image. ``offset`` serves ints and Values alike.
+    """
+
+    stripe_bytes: int
+    ports: int
+    aperture: int | None = None
+
+    def offset(self, addr):
+        lg_stripe = log2_int(self.stripe_bytes)
+        lg_ports = log2_int(self.ports)
+        return ((addr >> (lg_stripe + lg_ports)) << lg_stripe) | (
+            addr & (self.stripe_bytes - 1))
+
+
+@dataclass(frozen=True)
 class ReadPort:
     name: str
     issue_queue_depth: int
     return_buffer_beats: int
     sync_read_buffer: bool = True
     axi_data_width: int | None = None
+    # Set when the port is one of the interleaved region's ports and
+    # its image is the compacted one: the bus sees StripeMap.offset of
+    # the logical address, and the adapter adds the port's base.
+    address_map: StripeMap | None = None
 
 
 @dataclass(frozen=True)
@@ -878,6 +908,25 @@ class ReadTopology:
     secondary_region: int | None = None
     retirement_lanes: int = 1
     dual_bank_shared_port: bool = False
+    register_axi_requests: bool = False
+
+    def hbm_tiles(self, tiles=2):
+        """Split the external port list into independent stripe maps."""
+        secondary = self.regions[self.secondary_region]
+        count = len(secondary.ports) // tiles
+        if (count not in (2, 4, 8) or self.shared_port != 0
+                or secondary.ports != tuple(range(1, tiles * count + 1))
+                or any(port.address_map is None for port in self.ports[1:])):
+            raise ValueError('expected 2, 4 or 8 HBM ports per tile')
+        for start in range(1, 1 + tiles * count, count):
+            local = tuple(replace(port, address_map=replace(
+                port.address_map, ports=count))
+                for port in self.ports[start:start + count])
+            regions = list(self.regions)
+            regions[self.secondary_region] = replace(
+                secondary, ports=tuple(range(1, count + 1)))
+            yield replace(self, ports=(self.ports[0], *local),
+                          regions=tuple(regions))
 
     @property
     def payload_regions(self):
@@ -947,6 +996,24 @@ class ReadTopology:
                       for i in region.ports)):
                 raise ValueError(
                     'invalid SG1 interleave geometry or buffering')
+            # An address map compacts this region's interleave. Every
+            # port of the region carries the same one, it matches the
+            # interleave, and the compacted window fits each port.
+            maps = {self.ports[i].address_map for i in region.ports}
+            address_map = next((m for m in maps if m is not None), None)
+            if address_map is not None:
+                if None in maps:
+                    raise ValueError(
+                        'SG1 ports of one region must share one address map')
+                if stripe is None or (address_map.stripe_bytes,
+                                      address_map.ports) != (stripe, count):
+                    raise ValueError(
+                        'SG1 address map must match the region interleave')
+                if (address_map.aperture is not None
+                        and address_map.offset(region.end - 1)
+                        >= address_map.aperture):
+                    raise ValueError(
+                        'SG1 compacted window exceeds the port aperture')
         if self.scales.stripe_bytes is not None:
             raise ValueError('SG1 scales require a direct region')
         for i, port in enumerate(self.ports):
@@ -1089,6 +1156,21 @@ class StreamSupply(HasTRoomParams, Elaboratable):
         # moves a beat from outstanding to stored without changing used.
         self.p_used = Signal(range(self.sg_pay_fifo + 1))
         self.m_used = Signal(range(self.sg_meta_fifo + 1))
+        # The walker's bounds in the form the burst size compares them:
+        # the payload FIFO's free slots and the outstanding allowance,
+        # registers complementary to ``p_used`` and ``p_out`` (the same
+        # updates negated, reset to their capacities). The walker's
+        # recurrence -- outstanding, burst size, issue, outstanding --
+        # then starts at a register rather than at two subtractors and
+        # a wide compare behind them.
+        self.p_allow = min(self.sg_pay_fifo, self.sg_credits)
+        self.m_allow = min(self.sg_meta_fifo, self.sg_credits)
+        self.p_room = Signal(range(self.sg_pay_fifo + 1),
+                             reset=self.sg_pay_fifo)
+        self.p_credit = Signal(range(self.p_allow + 1), reset=self.p_allow)
+        self.m_room = Signal(range(self.sg_meta_fifo + 1),
+                             reset=self.sg_meta_fifo)
+        self.m_credit = Signal(range(self.m_allow + 1), reset=self.m_allow)
         self.pair = Signal(self.rows_bits)
         self.j = Signal(self.lg_act_segs)
         self.lane = Signal(self.lg_lane)
@@ -1181,6 +1263,12 @@ class StreamSupply(HasTRoomParams, Elaboratable):
         # to the tail instead of per-successor group-index compares.
         tail_lanes = self.tail_lanes
         grp_rem = self.grp_rem
+        # Keep the full row-group count out of the emission decision.
+        group_distance = Signal(3)
+        next_group_count = grp_rem - 1
+
+        def saturated_distance(groups):
+            return Mux(groups > 7, 7, (groups[:3] - 1)[:3])
         groups_n = rtl_stream_groups(self.rows, n)
         tail_n = (self.rows - (groups_n - 1) * n)[:lg_lane + 1]
 
@@ -1193,17 +1281,16 @@ class StreamSupply(HasTRoomParams, Elaboratable):
         m_addr, m_rem = self.m_addr, self.m_rem
         p_out, m_out = self.p_out, self.m_out
 
-        def burst_size(rem, used, outstanding, depth):
-            # Both differences are nonnegative by the reservation
-            # invariant. Keep local arithmetic at capacity width; only
-            # the final tail comparison touches the 48-bit region length.
-            room = Signal(range(depth + 1))
-            credit = Signal(range(min(depth, self.sg_credits) + 1))
+        # ``room`` and ``credit`` are the registered bounds (p_room and
+        # p_credit: the free slots and the outstanding allowance); both
+        # bound the reservation, so the cap is the lesser of them and
+        # the burst limit.
+        lg_burst = Shape.cast(range(self.sg_burst_beats + 1)).width
+
+        def burst_size(rem, room, credit):
             cap = Signal(range(self.sg_burst_beats + 1))
             burst = Signal(range(self.sg_burst_beats + 1))
             m.d.comb += [
-                room.eq(depth - used),
-                credit.eq(min(depth, self.sg_credits) - outstanding),
                 cap.eq(
                     Mux(
                         room < credit,
@@ -1211,9 +1298,20 @@ class StreamSupply(HasTRoomParams, Elaboratable):
                             self.sg_burst_beats),
                         Mux(credit < self.sg_burst_beats, credit,
                             self.sg_burst_beats))),
-                burst.eq(Mux(rem < cap, rem, cap)),
+                # A burst is at most sg_burst_beats, so against the
+                # 48-bit region length only the length's low lg_burst
+                # bits can decide: from 2**lg_burst up, the cap is the
+                # burst (a full compare over the whole length was the
+                # deepest chain of the request recurrence).
+                burst.eq(
+                    Mux(rem[lg_burst:] != 0, cap,
+                        Mux(rem[:lg_burst] < cap, rem[:lg_burst], cap))),
             ]
             return burst
+
+        def tail_reached(burst, rem):
+            # ``burst == rem`` by the same argument.
+            return (rem[lg_burst:] == 0) & (burst == rem[:lg_burst])
 
         payload_addr = p_addr
         if self.striped:
@@ -1230,37 +1328,56 @@ class StreamSupply(HasTRoomParams, Elaboratable):
                     secondary_addr.eq(self.secondary_base),
                     phase.eq(0)
                 ]
-        p_burst = burst_size(p_rem, self.p_used, p_out, self.sg_pay_fifo)
-        m_burst = burst_size(m_rem, self.m_used, m_out, self.sg_meta_fifo)
+        p_burst = burst_size(p_rem, self.p_room, self.p_credit)
+        m_burst = burst_size(m_rem, self.m_room, self.m_credit)
         # Accumulate freed payload reservations before another request.
         # Greedy single-beat refills fragment a linear stream into tiny
         # AXI transactions. Clip the threshold to the payload capacity
         # and outstanding limit, and admit the final short region tail,
         # so batching cannot strand a small FIFO or terminal remainder.
         p_min = min(self.sg_min_burst_beats, self.sg_pay_fifo, self.sg_credits)
+        # Boundaries clip the payload burst: the end of a stripe in an
+        # interleaved region, and the format-0 chunk phase. The clip is
+        # the least of the bounds the address is held to; that limit is
+        # found among values the registers already hold, while the
+        # burst size is still being computed, so the clipped size is
+        # one compare and one mux beyond it. (Each bound used to add a
+        # compare and a mux on the size itself, in series.) A bound not
+        # met is the limit's all-ones, above any burst.
+        p_raw = p_burst
+        lg_limit = max(lg_burst, 1 + max(
+            [log2_int(region.stripe_bytes) - self.lg_beat
+             for region in (self.read_topology.payload_regions
+                            if self.read_topology is not None else ())
+             if region.stripe_bytes is not None] or [0]))
+        limit = Const((1 << lg_limit) - 1, lg_limit)
         stripe_tail = Const(0)
         if self.read_topology is not None:
             for region in self.read_topology.payload_regions:
                 if region.stripe_bytes is not None:
                     stripe_left = region.beats_to_boundary(
                         payload_addr, self.lg_beat)
-                    at_boundary = (region.contains(payload_addr, payload_addr)
-                                   & (p_burst >= stripe_left))
-                    p_burst = Mux(at_boundary, stripe_left, p_burst)
-                    stripe_tail |= at_boundary
+                    inside = region.contains(payload_addr, payload_addr)
+                    limit = Mux(inside,
+                                Mux(limit < stripe_left, limit, stripe_left),
+                                limit)
+                    stripe_tail = stripe_tail | (inside
+                                                 & (p_raw >= stripe_left))
         if self.striped:
-            phase_limit = striped & (p_burst >= phase_left)
-            p_burst = Mux(phase_limit, phase_left, p_burst)
-            stripe_tail |= phase_limit
-        p_want = self.run & (p_burst != 0) & ((p_burst >= p_min)
-                                              | (p_burst == p_rem)
-                                              | stripe_tail)
+            limit = Mux(striped,
+                        Mux(limit < phase_left, limit, phase_left), limit)
+            stripe_tail = stripe_tail | (striped & (p_raw >= phase_left))
+        p_burst = Signal(range(self.sg_burst_beats + 1))
+        m.d.comb += p_burst.eq(Mux(p_raw >= limit, limit, p_raw))
+        p_want = self.run & p_burst.any() & ((p_burst >= p_min)
+                                             | tail_reached(p_burst, p_rem)
+                                             | stripe_tail)
         # Metadata defaults to eager refills: batching it requires more
         # lead time/storage ahead of the much larger payload stream.
         m_min = min(self.sg_meta_min_burst_beats, self.sg_meta_fifo,
                     self.sg_credits)
-        m_want = self.run & (m_burst != 0) & ((m_burst >= m_min)
-                                              | (m_burst == m_rem))
+        m_want = self.run & m_burst.any() & ((m_burst >= m_min)
+                                             | tail_reached(m_burst, m_rem))
         request = self.req_q.enq
         m.d.comb += [
             request.valid.eq(p_want | m_want),
@@ -1316,6 +1433,13 @@ class StreamSupply(HasTRoomParams, Elaboratable):
             self.p_used.eq(self.p_used + Mux(p_book, p_burst, 0) - p_deq),
             self.m_used.eq(self.m_used + Mux(m_book, m_burst, 0) -
                            self.meta_q.deq.fire),
+            self.p_room.eq(self.p_room - Mux(p_book, p_burst, 0) + p_deq),
+            self.m_room.eq(self.m_room - Mux(m_book, m_burst, 0) +
+                           self.meta_q.deq.fire),
+            self.p_credit.eq(self.p_credit - Mux(p_book, p_burst, 0)
+                             + p_land),
+            self.m_credit.eq(self.m_credit - Mux(m_book, m_burst, 0)
+                             + m_land),
         ]
         with m.If(p_land != 0):
             m.d.sync += self.pay_beats.eq(self.pay_beats + p_land)
@@ -1418,7 +1542,7 @@ class StreamSupply(HasTRoomParams, Elaboratable):
             st_pair[0].eq(pair),
             st_j[0].eq(j),
             st_lane[0].eq(lane),
-            st_dist[0].eq(Mux(grp_rem > 7, 7, (grp_rem[:3] - 1)[:3])),
+            st_dist[0].eq(group_distance),
             st_crossed[0].eq(0),
         ]
         for k in range(1, n + 1):
@@ -1434,6 +1558,21 @@ class StreamSupply(HasTRoomParams, Elaboratable):
         states = list(zip(st_pair, st_j, st_lane, st_dist))
 
         pay = self.pay_q.deq
+        if self.split_responses and any(port.address_map is not None
+                                        for port in self.read_topology.ports):
+            # HBM: isolate BRAM outputs from the assembler's slot muxes.
+            # Credits return on dequeue. The extra slot owns the complete
+            # bundle until accepted, including its dual/triple qualifiers.
+            source = pay
+            pay = Decoupled(StreamPayPair, self.params,
+                            triple=self.triple_retirement)
+            m.d.comb += source.ready.eq(~pay.valid | pay.ready)
+            with m.If(self.start | self.pay_q.flush):
+                m.d.sync += pay.valid.eq(0)
+            with m.Elif(source.ready):
+                m.d.sync += pay.valid.eq(source.valid)
+            with m.If(source.fire):
+                m.d.sync += pay.bits.eq(source.bits)
         if not self.split_responses:
             data = pay.bits.data
         # Format selects: payload pitch (bytes per window for the
@@ -1737,7 +1876,7 @@ class StreamSupply(HasTRoomParams, Elaboratable):
         flat_meta_ok = [mhave >= 2 * (e + 1) for e in range(n)]
         # The bonded group covers t lanes; its chunks and entries must
         # all be resident and every target queue ready.
-        t0 = Mux(grp_rem == 1, tail_lanes, n)
+        t0 = Mux(group_distance == 0, tail_lanes, n)
         kq_mneed = Mux(is_q6, (t0 << 4) + (t0 << 1), t0 << 4)
         kq_grp_ok = (avail >= t0) & (mhave >= kq_mneed)
         if self.mm_starvation_counters:
@@ -1900,9 +2039,12 @@ class StreamSupply(HasTRoomParams, Elaboratable):
                     pair.eq(states[e + 1][0]),
                     j.eq(states[e + 1][1]),
                     lane.eq(states[e + 1][2]),
-                    grp_rem.eq(
-                        Mux(grp_rem == 1, 1, grp_rem - st_crossed[e + 1])),
                 ]
+                with m.If(st_crossed[e + 1] & (group_distance != 0)):
+                    m.d.sync += [
+                        grp_rem.eq(next_group_count),
+                        group_distance.eq(saturated_distance(next_group_count)),
+                    ]
 
         #
         # Start: latch cursors from the configuration inputs on the
@@ -1922,10 +2064,15 @@ class StreamSupply(HasTRoomParams, Elaboratable):
                 m_out.eq(0),
                 self.p_used.eq(0),
                 self.m_used.eq(0),
+                self.p_room.eq(self.sg_pay_fifo),
+                self.m_room.eq(self.sg_meta_fifo),
+                self.p_credit.eq(self.p_allow),
+                self.m_credit.eq(self.m_allow),
                 pair.eq(0),
                 j.eq(0),
                 lane.eq(0),
                 grp_rem.eq(groups_n),
+                group_distance.eq(saturated_distance(groups_n)),
                 tail_lanes.eq(tail_n),
                 mhave.eq(0),
             ]
@@ -1967,7 +2114,8 @@ class StreamGemv(HasTRoomParams, Elaboratable):
                  *,
                  mem_base=0,
                  mem_size=None,
-                 read_topology=None):
+                 read_topology=None,
+                 accept_slice=False):
         super().__init__(params)
 
         # Device memory window bounding every DRAM byte the reader
@@ -2009,6 +2157,19 @@ class StreamGemv(HasTRoomParams, Elaboratable):
         self.status = Signal(Status)
         self.active = Signal()
         self.start_ok = Signal()
+        # Coupled readers validate both halves before either can issue.
+        self.local_error = Signal(Status)
+        self.peer_error = Signal(Status, reset=Status.OK)
+        # With ``accept_slice`` (the tiles of a multi-SLR image) the
+        # unit takes the offer and the verdicts through registers and
+        # fires only on ``verdict``, the core's registered verdict on
+        # every tile's check of the offered command; ``checking`` says
+        # ``local_error`` is that command's.
+        self.accept_slice = accept_slice
+        self.verdict = Signal()
+        self.checking = Signal()
+        self.cancel_offer = Signal()
+        self.mirror_commit = Signal()
         self.act_fill_busy = Signal()
         self.act_commit_pending = Signal()
 
@@ -2124,7 +2285,6 @@ class StreamGemv(HasTRoomParams, Elaboratable):
         p_total_r = Signal(ext_w)
         m_total_r = Signal(ext_w)
 
-        offer = self.sink.bits
         o_fmt = Signal(Format)
         o_k = Signal(self.lg_act_k + 1)
         o_rows = Signal(self.rows_bits)
@@ -2198,7 +2358,40 @@ class StreamGemv(HasTRoomParams, Elaboratable):
             mem_end.eq(self.mem_base + self.mem_size),
         ]
         range_ok = p_in_range & m_in_range
-        ok = shape_ok & align_ok & range_ok
+        m.d.comb += self.local_error.eq(
+            Mux(~shape_ok, Status.BAD_SHAPE,
+                Mux(~align_ok, Status.BAD_ALIGN,
+                    Mux(~range_ok, Status.BAD_RANGE, Status.OK))))
+        # What the accept sees of the offer and of the other tiles. The
+        # core fans the offer out combinationally and aggregates the
+        # tiles' ``local_error`` into ``peer_error`` combinationally, so
+        # in one SLR every tile fires in the cycle of its CHK on the
+        # same verdict. A tile in another SLR (``accept_slice``)
+        # registers the three where they land and fires only on
+        # ``verdict``, which the core raises once every tile is in CHK
+        # and holds until they fire: the tiles then see the offer a
+        # cycle or two apart and still fire together, and no path of
+        # the accept crosses an SLR boundary in the cycle it is decided.
+        offer = self.sink.bits
+        valid = self.sink.valid
+        cancel = self.cancel_offer
+        peer_error = self.peer_error
+        verdict = Const(1)
+        if self.accept_slice:
+            valid_q = Signal(name='sink_valid_q')
+            cancel_q = Signal()
+            peer_error_q = Signal(Status, reset=Status.OK)
+            verdict_q = Signal(name='verdict_q')
+            m.d.sync += [
+                valid_q.eq(self.sink.valid),
+                cancel_q.eq(self.cancel_offer),
+                peer_error_q.eq(self.peer_error),
+                verdict_q.eq(self.verdict),
+            ]
+            valid, peer_error, verdict = valid_q, peer_error_q, verdict_q
+            cancel = cancel_q
+        fire = valid & self.sink.ready
+        ok = (self.local_error == Status.OK) & (peer_error == Status.OK)
 
         pair = self.join_pair
         seg = self.join_seg
@@ -2229,7 +2422,8 @@ class StreamGemv(HasTRoomParams, Elaboratable):
         commit_act = Signal()
         m.d.comb += [
             commit_act.eq(self.act_commit_pending & ~self.act_fill_busy),
-            self.actram.commit.eq((self.start_ok & ~defer_act) | commit_act),
+            self.actram.commit.eq((self.start_ok & ~defer_act) | commit_act
+                                  | self.mirror_commit),
         ]
         with m.If(commit_act):
             m.d.sync += self.act_commit_pending.eq(0)
@@ -2243,10 +2437,24 @@ class StreamGemv(HasTRoomParams, Elaboratable):
 
         if self.mm_starvation_counters:
             seen_issue = Signal()
+            # The starvation counters are observers, and they count one
+            # cycle behind: a RUN cycle's events, its class selection and
+            # its MAC increment are registered here and added after the
+            # FSM, in the next cycle, whatever state that is (so every
+            # cycle is counted exactly once, and the last RUN cycle's
+            # events land two cycles before DONE is visible). No
+            # counter's carry chain then hangs off the observed signals:
+            # the walker's eligibility, the join pointers and the lane
+            # masks used to end in the increments, the deepest chains of
+            # the matrix unit after the request recurrence.
+            diag_active = Signal()
+            diag_macs = Signal()
+            diag_macs_add = Signal(48)
+            m.d.sync += [diag_active.eq(0), diag_macs.eq(0)]
         with m.FSM() as fsm:
             with m.State('IDLE'):
                 m.d.comb += self.sink.ready.eq(0)
-                with m.If(self.sink.valid):
+                with m.If(valid):
                     # Bits are stable until fire (Core's queue head is
                     # immutable across the offer), so latching now and
                     # firing from CHK observes the same descriptor.
@@ -2283,20 +2491,21 @@ class StreamGemv(HasTRoomParams, Elaboratable):
                     m.next = 'CHK'
 
             with m.State('CHK'):
-                # Valid may have dropped after IDLE (epi.ready/halt
-                # gate it in Core); the bits cannot change, so wait
-                # here with ready asserted until the offer returns.
-                m.d.comb += self.sink.ready.eq(1)
+                # A temporary stall can withdraw valid. On abort it
+                # will never return, and no reader has started yet.
+                # With ``accept_slice`` the fire also waits for the
+                # core's verdict; ready is its flag.
+                m.d.comb += self.sink.ready.eq(verdict)
                 # ``start_ok`` is the accept-cycle pulse Core consumes
                 # (epilogue start and the reader error-tracker clear):
                 # it fans out to register enables only, so keeping it
                 # combinational here does not reintroduce the
                 # acceptance cone into the datapath.
-                m.d.comb += self.start_ok.eq(self.sink.fire & ok)
+                m.d.comb += self.start_ok.eq(fire & ok)
                 m.d.comb += defer_act.eq(offer.early_weights
                                          & self.act_fill_busy)
 
-                with m.If(self.sink.fire & ok):
+                with m.If(fire & ok):
                     m.d.sync += [
                         cur_fmt.eq(o_fmt),
                         self.act_commit_pending.eq(defer_act),
@@ -2330,16 +2539,25 @@ class StreamGemv(HasTRoomParams, Elaboratable):
                     if self.mm_starvation_counters:
                         m.d.sync += seen_issue.eq(0)
                     m.next = 'RUN'
-                with m.Elif(self.sink.fire):
+                with m.Elif(fire):
                     m.d.comb += [
                         self.done.eq(1),
-                        self.status.eq(
-                            Mux(
-                                shape_ok,
-                                Mux(align_ok, Status.BAD_RANGE,
-                                    Status.BAD_ALIGN), Status.BAD_SHAPE)),
+                        self.status.eq(Mux(self.local_error != Status.OK,
+                                           self.local_error, peer_error)),
                     ]
+                    # With ``accept_slice`` the offer is still in its
+                    # register a cycle after it fired: let it go, or
+                    # IDLE would take the same descriptor for a new
+                    # accept and wait in CHK for a valid that never
+                    # returns.
+                    m.next = 'RELEASE' if self.accept_slice else 'IDLE'
+                with m.Elif(cancel):
                     m.next = 'IDLE'
+
+            if self.accept_slice:
+                with m.State('RELEASE'):
+                    with m.If(~valid):
+                        m.next = 'IDLE'
 
             with m.State('RUN'):
                 m.d.sync += start_r.eq(0)
@@ -2469,17 +2687,26 @@ class StreamGemv(HasTRoomParams, Elaboratable):
                     qk = (cur_fmt == Format.Q8_0) & (cur_k == 128)
                     pv = (cur_fmt == Format.Q8_0) & (cur_k == 64) & (cur_rows
                                                                      == 128)
-                    for kind, selected in zip(MM_STARVATION_CLASSES,
-                                              (~(qk | pv), qk, pv)):
-                        with m.If(selected):
-                            for field, event in events.items():
-                                counter = self.diag[f'{kind}_{field}']
-                                with m.If(event):
-                                    m.d.sync += counter.eq(counter + event)
-                            with m.If(seg_fire):
-                                macs = self.diag[f'{kind}_macs']
-                                m.d.sync += macs.eq(macs +
-                                                    self.seg_len * n_active)
+                    diag_event = {
+                        field: Signal.like(event, name=f'diag_ev_{field}')
+                        for field, event in events.items()
+                    }
+                    diag_class = [
+                        Signal(name=f'diag_cls_{kind}')
+                        for kind in MM_STARVATION_CLASSES
+                    ]
+                    m.d.sync += diag_active.eq(1)
+                    m.d.sync += [
+                        diag_event[field].eq(event)
+                        for field, event in events.items()
+                    ]
+                    m.d.sync += [
+                        selected.eq(sel)
+                        for selected, sel in zip(diag_class, (~(qk | pv), qk, pv))
+                    ]
+                    with m.If(seg_fire):
+                        m.d.sync += diag_macs_add.eq(self.seg_len * n_active)
+                        m.d.sync += diag_macs.eq(1)
                 m.d.sync += self.run_cycles.eq(self.run_cycles + 1)
                 with m.If(seg_fire):
                     m.d.sync += [
@@ -2527,6 +2754,17 @@ class StreamGemv(HasTRoomParams, Elaboratable):
                 ]
                 m.next = 'IDLE'
 
+        if self.mm_starvation_counters:
+            for kind, selected in zip(MM_STARVATION_CLASSES, diag_class):
+                with m.If(diag_active & selected):
+                    for field, event in diag_event.items():
+                        counter = self.diag[f'{kind}_{field}']
+                        with m.If(event):
+                            m.d.sync += counter.eq(counter + event)
+                    with m.If(diag_macs):
+                        macs = self.diag[f'{kind}_macs']
+                        m.d.sync += macs.eq(macs + diag_macs_add)
+
         m.d.comb += [
             # Exactly the RUN window: the accept pipeline (EXT/CHK)
             # must not enable the walkers, matching the supply's
@@ -2553,6 +2791,7 @@ class StreamGemv(HasTRoomParams, Elaboratable):
             self.supply.m_total.eq(m_total_r),
             self.actram.pin.eq(~fsm.ongoing('IDLE')),
             self.active.eq(~fsm.ongoing('IDLE')),
+            self.checking.eq(fsm.ongoing('CHK')),
             self.feed_beats.eq(self.supply.pay_beats + self.supply.meta_beats),
             self.pay_beats.eq(self.supply.pay_beats),
             self.meta_beats.eq(self.supply.meta_beats),
@@ -2584,7 +2823,8 @@ class StreamAxiReader(HasTRoomParams, Elaboratable):
     RRESP; the command layer accumulates it over the current command.
     """
 
-    def __init__(self, params, *, bus_name=None, axi_data_width=None):
+    def __init__(self, params, *, bus_name=None, axi_data_width=None,
+                 register_requests=False):
         super().__init__(params)
 
         axi_data_width = axi_data_width or self.data_width
@@ -2592,6 +2832,7 @@ class StreamAxiReader(HasTRoomParams, Elaboratable):
             raise ValueError(
                 'AXI reads must use full or half logical beat width')
         self.half_width = axi_data_width != self.data_width
+        self.register_requests = register_requests
         self.bus = AXIInterface(data_width=axi_data_width,
                                 addr_width=self.addr_width,
                                 id_width=self.id_width,
@@ -2656,7 +2897,10 @@ class StreamAxiReader(HasTRoomParams, Elaboratable):
         # request unissued and the beats were lost. (Both found by the
         # llama.cpp raw-command suite against the Verilator image:
         # region bases three beats before a 4 KiB boundary.)
-        ar_direct = req.valid & ~busy & direct & tag_q.enq.ready
+        # V80 stages even single-burst requests in the existing page splitter
+        # to isolate the request decoder from the shared AXI arbiter.
+        ar_direct = (Const(0) if self.register_requests else
+                     req.valid & ~busy & direct & tag_q.enq.ready)
         ar_hold = busy & tag_q.enq.ready
         ar_fire = self.bus.ar.valid & self.bus.ar.ready
         last_sub = ar_fire & ~ar_direct & (hold_rem == hold_burst)
@@ -2698,7 +2942,7 @@ class StreamAxiReader(HasTRoomParams, Elaboratable):
                 with m.If(hold_rem == hold_burst):
                     m.d.sync += busy.eq(0)
 
-        with m.If(~busy & req.valid & ~direct):
+        with m.If(~busy & req.valid & (Const(self.register_requests) | ~direct)):
             m.d.sync += [
                 busy.eq(1),
                 hold_addr.eq(req.bits.addr),
@@ -2839,7 +3083,8 @@ class StreamMultiPortReader(HasTRoomParams, Elaboratable):
         self.readers = [
             StreamAxiReader(params,
                             bus_name=port.name,
-                            axi_data_width=port.axi_data_width)
+                            axi_data_width=port.axi_data_width,
+                            register_requests=read_topology.register_axi_requests)
             for port in read_topology.ports
         ]
         self.bus = self.readers[read_topology.shared_port].bus
@@ -2924,6 +3169,21 @@ class StreamMultiPortReader(HasTRoomParams, Elaboratable):
                 store.w_en.eq(reader.rresp.fire & ~reader.rresp.bits.meta),
                 store.w_data.eq(reader.rresp.bits.data),
             ]
+            # A port with an address map serves one compacted region.
+            # The request keeps its logical address through every range
+            # check, the order queue and the walker; only the bus sees
+            # the port-relative offset. A scale request, or one to the
+            # primary region, passes unchanged.
+            if config.address_map is not None:
+                for region in topology.payload_regions:
+                    if (region.stripe_bytes is not None
+                            and index in region.ports):
+                        hit = region.contains(
+                            req.bits.addr, req.bits.addr) & ~req.bits.meta
+                        m.d.comb += sink.bits.addr.eq(
+                            Mux(hit,
+                                config.address_map.offset(req.bits.addr),
+                                req.bits.addr))
 
         self.stores = stores
         self.order_q = order

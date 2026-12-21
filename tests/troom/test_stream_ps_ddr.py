@@ -15,6 +15,7 @@ from troom.stream import (
     StreamMultiPortReader,
     pack_stream_q8_0,
 )
+from troom.platforms.v80 import v80_read_topology
 from troom.platforms.zu15 import zu15_read_topology
 from tests.troom.model import split_sg1_payload
 from tests.troom.test_stream import (
@@ -130,14 +131,16 @@ def test_hp_ports_issue_independently_and_retire_in_order():
     (9, 'fast-lean'),
     (10, 'fast-five'),
     (11, 'fast-five'),
+    (11, 'v80'),
+    (None, 'v80'),
 ])
 def test_sg1_routes_payload_and_scales(pl_beats, profile):
-    n_outputs = 5 if profile == 'fast-five' else 4
+    n_outputs = 5 if profile in ('fast-five', 'v80') else 4
     params = dict(PARAMS,
                   data_width=512,
                   n_outputs=n_outputs,
                   sg_min_burst_beats=16)
-    if profile in ('fast', 'fast-lean', 'fast-five'):
+    if profile in ('fast', 'fast-lean', 'fast-five', 'v80'):
         params.update(sg_pay_fifo=256, sg_credits=256)
     if profile == 'generic':
         topology = ReadTopology(
@@ -153,6 +156,8 @@ def test_sg1_routes_payload_and_scales(pl_beats, profile):
             secondary_region=1,
             retirement_lanes=1,
         )
+    elif profile == 'v80':
+        topology = v80_read_topology(params)
     else:
         topology = zu15_read_topology(params,
                                       fast_hp=profile
@@ -185,7 +190,7 @@ def test_sg1_routes_payload_and_scales(pl_beats, profile):
                                      n_outputs=n_outputs)
     # A short first stripe exercises clipping below the minimum request size.
     stripe = secondary.stripe_bytes
-    payload_base = secondary.start + stripe - 64
+    payload_base = secondary.start + (stripe or 4096) - 64
     meta_base = topology.scales.start + 0x1000
     pl_base = primary.start + 0x2000
     if pl_beats is not None:
@@ -220,7 +225,7 @@ def test_sg1_routes_payload_and_scales(pl_beats, profile):
                                    if base <= addr < base + len(data))
                 assert addr + beat_bytes * beats <= base + (len(image) +
                                                             63) // 64 * 64
-                if port != primary_port:
+                if port != primary_port and secondary.stripe_bytes is not None:
                     assert secondary.ports[(addr // stripe) %
                                            len(secondary.ports)] == port
                     assert addr // stripe == (addr + beat_bytes * beats -

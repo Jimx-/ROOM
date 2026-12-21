@@ -29,14 +29,14 @@ class IntMac(Elaboratable):
     product_latency = 1
     output_latency = 2
 
-    def __init__(self, *, a_width=8, b_width=8, first=False):
+    def __init__(self, *, a_width=8, b_width=8, first=False, cascade_width=48):
         if a_width < 1 or b_width < 1 or a_width + b_width > 48:
             raise ValueError('signed product must fit in 48 bits')
         self.a = Signal(signed(a_width))
         self.first = first
         self.b = Signal(signed(b_width))
-        self.cascade_in = Signal(signed(48))
-        self.cascade_out = Signal(signed(48))
+        self.cascade_in = Signal(signed(cascade_width))
+        self.cascade_out = Signal(signed(cascade_width))
         self.result = Signal(signed(48))
 
     def elaborate(self, platform):
@@ -407,7 +407,8 @@ class MacArray(HasTRoomParams, Elaboratable):
                 for pos in range(cl):
                     wb = w_pairs[pos][8 * c:8 * c + 8].as_signed()
                     ab = a_pairs[pos][8 * c:8 * c + 8].as_signed()
-                    pe = IntMac(first=(pos == 0))
+                    pe = IntMac(first=(pos == 0),
+                                cascade_width=getattr(platform, 'int_mac_cascade_width', 48))
                     m.submodules[f'pe{p}_{c}_{pos}'] = pe
                     m.d.comb += [
                         pe.a.eq(wb),

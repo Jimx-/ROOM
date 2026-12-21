@@ -462,6 +462,37 @@ def split_sg1_payload(payload, pl_beats=SG1_DEFAULT_PL_BEATS):
     return bytes(pl), bytes(ps)
 
 
+def hbm_stripe_split(payload, n_ports, stripe):
+    """Per-port images of a payload striped across ``n_ports`` HBM ports.
+
+    The host mirror of ``troom.stream.StripeMap`` and of the PCIe
+    driver's scatter: stripe ``i`` of the logical ``payload`` (``stripe``
+    bytes) lives in port ``i % n_ports`` at ``(i // n_ports) * stripe``,
+    so each port holds its stripes in order as one linear range. Returns
+    ``n_ports`` byte strings whose lengths sum to ``len(payload)``; the
+    last stripe may be short and then so is the last port's image.
+    """
+    if n_ports < 1 or n_ports & (n_ports - 1) or stripe < 1 or stripe & (stripe - 1):
+        raise ValueError('ports and stripe must be powers of two')
+    images = [bytearray() for _ in range(n_ports)]
+    for index, start in enumerate(range(0, len(payload), stripe)):
+        images[index % n_ports] += payload[start:start + stripe]
+    return tuple(bytes(image) for image in images)
+
+
+def hbm_stripe_gather(images, stripe, length):
+    """The logical payload back from per-port images (``hbm_stripe_split``)."""
+    images = tuple(bytes(image) for image in images)
+    payload = bytearray()
+    index = 0
+    while len(payload) < length:
+        image = images[index % len(images)]
+        offset = (index // len(images)) * stripe
+        payload += image[offset:offset + stripe]
+        index += 1
+    return bytes(payload[:length])
+
+
 def pack_row(fmt, segs):
     """Pack per-segment logical fields into device-format row bytes.
 

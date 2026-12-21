@@ -5,6 +5,7 @@ from amaranth.back import verilog
 from amaranth.hdl.ir import Fragment
 
 from troom.matrix import IntMac, MacArray
+from troom.platforms.v80 import V80Platform
 from roomsoc.platform.kc705 import KC705Platform
 from roomsoc.platform.ku040 import KU040Platform
 
@@ -27,9 +28,10 @@ class Chain(Elaboratable):
 
     def elaborate(self, platform):
         m = Module()
-        x = IntMac(first=self.first)
-        y = IntMac()
-        prefix = 'dsp' if isinstance(platform, KU040Platform) else 'generic'
+        cascade_width = getattr(platform, 'int_mac_cascade_width', 48)
+        x = IntMac(first=self.first, cascade_width=cascade_width)
+        y = IntMac(cascade_width=cascade_width)
+        prefix = 'dsp' if hasattr(platform, 'get_int_mac') else 'generic'
         m.submodules[f'{prefix}_x'] = x
         m.submodules[f'{prefix}_y'] = y
         m.d.comb += [
@@ -70,13 +72,17 @@ def test_factory_errors_propagate():
 
 
 @pytest.mark.parametrize('first', [False, True])
-def test_dsp48e2_matches_behavioral(tmp_path, first):
+@pytest.mark.parametrize('platform_type, primitive', [
+    (KU040Platform, 'DSP48E2'),
+    (V80Platform, 'DSP58'),
+])
+def test_native_dsp_cascade_matches_portable(tmp_path, first, platform_type, primitive):
     """Two cascaded cells: signed extremes, overflow, zeros, random, reset."""
     unisim = os.environ.get('VIVADO_UNISIM')
     if not unisim or not shutil.which('iverilog'):
         pytest.skip('set VIVADO_UNISIM to Vivado data/verilog/src/unisims')
     unisim = Path(unisim)
-    (tmp_path / 'dsp.v').write_text(emit(KU040Platform(), 'dsp_chain', first))
+    (tmp_path / 'dsp.v').write_text(emit(platform_type(), 'dsp_chain', first))
     (tmp_path / 'ref.v').write_text(emit(None, 'ref_chain', first))
     (tmp_path / 'tb.v').write_text('''
 `timescale 1ns/1ps
@@ -105,7 +111,7 @@ module tb;
       @(posedge clk); #1;
       if (actual !== expected) $fatal(1, "cycle %0d: %h != %h", i, actual, expected);
     end
-    $display("PASS DSP48E2 cascade equivalence");
+    $display("PASS native DSP cascade equivalence");
     $finish;
   end
 endmodule
@@ -116,7 +122,8 @@ endmodule
         str(tmp_path / 'tb.v'),
         str(tmp_path / 'dsp.v'),
         str(tmp_path / 'ref.v'),
-        str(unisim / 'DSP48E2.v'),
+        '-y', str(unisim),
+        str(unisim / f'{primitive}.v'),
         str(unisim.parent / 'glbl.v')
     ],
                    check=True,
@@ -126,7 +133,7 @@ endmodule
                             check=True,
                             capture_output=True,
                             text=True)
-    assert 'PASS DSP48E2 cascade equivalence' in result.stdout
+    assert 'PASS native DSP cascade equivalence' in result.stdout
 
 
 def test_mac_array_cascade_drc(tmp_path):

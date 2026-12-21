@@ -10,22 +10,32 @@ from roomsoc.interconnect.stream import Valid
 class XilinxPlatform(VendorXilinxPlatform):
 
     def get_dsp48e2_int_mac(self, mac):
+        return self._get_int_mac(mac, versal=False)
+
+    def get_dsp58_int_mac(self, mac):
+        return self._get_int_mac(mac, versal=True)
+
+    def _get_int_mac(self, mac, *, versal):
         """Implement IntMac's fixed M/P timing using a dedicated cascade."""
-        if len(mac.a) > 27 or len(mac.b) > 18:
-            raise ValueError('DSP48E2 signed operands must fit 27 x 18 bits')
+        limit_a, limit_b = (27, 24) if versal else (27, 18)
+        if len(mac.a) > limit_a or len(mac.b) > limit_b:
+            raise ValueError(f'DSP signed operands must fit {limit_a} x {limit_b} bits')
         m = Module()
-        a = Signal(signed(30))
-        b = Signal(signed(18))
+        a = Signal(signed(34 if versal else 30))
+        b = Signal(signed(limit_b))
+        result = Signal(signed(58)) if versal else mac.result
+        if versal:
+            m.d.comb += mac.result.eq(result[:48])
         m.d.comb += [a.eq(mac.a), b.eq(mac.b)]
         m.submodules.dsp = Instance(
-            'DSP48E2',
+            'DSP58' if versal else 'DSP48E2',
             p_A_INPUT='DIRECT',
             p_B_INPUT='DIRECT',
             p_AMULTSEL='A',
             p_BMULTSEL='B',
             p_PREADDINSEL='A',
             p_USE_MULT='MULTIPLY',
-            p_USE_SIMD='ONE48',
+            p_USE_SIMD='ONE58' if versal else 'ONE48',
             p_AREG=0,
             p_ACASCREG=0,
             p_BREG=0,
@@ -79,7 +89,8 @@ class XilinxPlatform(VendorXilinxPlatform):
             i_RSTALUMODE=0,
             i_RSTALLCARRYIN=0,
             o_PCOUT=mac.cascade_out,
-            o_P=mac.result,
+            o_P=result,
+            **(dict(i_ASYNC_RST=0, i_NEGATE=0) if versal else {}),
         )
         return m
 
